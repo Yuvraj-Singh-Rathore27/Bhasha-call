@@ -2,172 +2,155 @@
 //   translate(text, fromLang, toLang) -> Promise<string>
 // where fromLang/toLang are keys from languages.js (e.g. "bn", "hi").
 // Swap providers by setting TRANSLATOR in .env.
-const { LANGUAGES } = require('./languages');
+//
+// In use:
+//   groq   - full sentences (natural wording, free tier)      TRANSLATOR=groq
+//   google - live captions + backup when Groq fails/is slow   TRANSLATOR_LIVE / TRANSLATOR_FALLBACK
+//   mock   - no network, used by `npm test`
+const { LANGUAGES, isInLanguage } = require('./languages');
 
 // 1) Mock translator: no network, used for local testing and the self-test.
 async function mockTranslate(text, from, to) {
   return `[${from}→${to}] ${text}`;
 }
 
-// 2) Claude translator: calls the Anthropic Messages API.
-async function claudeTranslate(text, from, to) {
-  const key = process.env.ANTHROPIC_API_KEY;
-  if (!key) throw new Error('ANTHROPIC_API_KEY is not set');
-
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-api-key': key,
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify({
-      model: process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5',
-      max_tokens: 500,
-      system:
-        'You are a live phone-call interpreter. Translate the spoken sentence ' +
-        'naturally and conversationally, as a native speaker would say it. ' +
-        'Output ONLY the translation in the target script. No notes, no quotes.',
-      messages: [{
-        role: 'user',
-        content: `Translate from ${LANGUAGES[from].name} to ${LANGUAGES[to].name}:\n${text}`,
-      }],
-    }),
-  });
-
-  if (!res.ok) throw new Error(`Claude API ${res.status}: ${await res.text()}`);
-  const data = await res.json();
-  return data.content.map((c) => c.text || '').join('').trim();
-}
-
-// 3) Ollama translator. Two ways to run it:
-//    - Ollama Cloud: OLLAMA_URL=https://ollama.com + OLLAMA_API_KEY (from ollama.com/settings/keys)
-//    - Local (free, offline): install Ollama, `ollama pull <OLLAMA_MODEL>`,
-//      OLLAMA_URL=http://localhost:11434 and leave OLLAMA_API_KEY empty.
-//    Uses the OpenAI-compatible /v1/chat/completions endpoint, which both support.
-async function ollamaTranslate(text, from, to) {
-  const base = (process.env.OLLAMA_URL || 'http://localhost:11434').replace(/\/$/, '');
-  const model = process.env.OLLAMA_MODEL || 'gemma3:4b';
-  const key = process.env.OLLAMA_API_KEY;
-
-  const headers = { 'content-type': 'application/json' };
-  if (key) headers.authorization = `Bearer ${key}`;
-
-  let res;
-  try {
-    res = await fetch(`${base}/v1/chat/completions`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        model,
-        stream: false,
-        temperature: 0.2,
-        messages: [
-          {
-            role: 'system',
-            content:
-              'You are a live phone-call interpreter. Translate the spoken sentence ' +
-              'naturally and conversationally, as a native speaker would say it. ' +
-              'Output ONLY the translation in the target script. No notes, no quotes.',
-          },
-          {
-            role: 'user',
-            content: `Translate from ${LANGUAGES[from].name} to ${LANGUAGES[to].name}:\n${text}`,
-          },
-        ],
-      }),
-    });
-  } catch (e) {
-    throw new Error(`Cannot reach Ollama at ${base}. Is Ollama running? (${e.message})`);
-  }
-
-  if (!res.ok) throw new Error(`Ollama ${res.status}: ${await res.text()}`);
-  const data = await res.json();
-  return (data.choices?.[0]?.message?.content || '').trim();
-}
-
-// 4) Google translator: FREE, no API key, no download. Uses the public
+// 2) Google translator: FREE, no API key. Uses the public
 //    translate.googleapis.com endpoint. It is unofficial and rate-limited,
 //    so it suits a demo, not production (use the paid Cloud Translation API there).
 //    Language keys in languages.js (bn, hi, en, ta, te, mr) are valid Google codes.
 async function googleTranslate(text, from, to) {
   const url = 'https://translate.googleapis.com/translate_a/single?client=gtx&dt=t' +
     `&sl=${encodeURIComponent(from)}&tl=${encodeURIComponent(to)}&q=${encodeURIComponent(text)}`;
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
   if (!res.ok) throw new Error(`Google Translate ${res.status}`);
   const data = await res.json();
   return (data[0] || []).map((part) => part[0]).join('').trim();
 }
 
-// 5) Gemini translator: Google AI Studio key (free tier has low rate limits
-//    and can be slow at busy times, so pair it with TRANSLATOR_FALLBACK=google).
-async function geminiTranslate(text, from, to) {
-  const key = process.env.GEMINI_API_KEY;
-  if (!key) throw new Error('GEMINI_API_KEY is not set');
-  const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-    method: 'POST',
-    signal: AbortSignal.timeout(Number(process.env.GEMINI_TIMEOUT_MS) || 4000),
-    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
-    body: JSON.stringify({
-      systemInstruction: {
-        parts: [{
-          text: 'You are a live phone-call interpreter. Translate the spoken sentence ' +
-            'naturally and conversationally, as a native speaker would say it. ' +
-            'Output ONLY the translation in the target script. No notes, no quotes.',
-        }],
+// 3) Groq translator: free tier, fast (~0.5-2 s). GROQ_API_KEY from
+//    console.groq.com. The free tier has per-minute limits, so captions stay on
+//    Google and Google is the fallback.
+async function groqTranslate(text, from, to) {
+  const key = process.env.GROQ_API_KEY;
+  if (!key) throw new Error('GROQ_API_KEY is not set');
+  const model = process.env.GROQ_MODEL || 'openai/gpt-oss-20b';
+  const body = {
+    model,
+    temperature: 0.2,
+    messages: [
+      {
+        role: 'system',
+        content:
+          'You are a live phone-call interpreter. Translate the spoken sentence ' +
+          'naturally and conversationally, as a native speaker would say it. ' +
+          'Output ONLY the translation in the target script. No notes, no quotes.',
       },
-      contents: [{
-        role: 'user',
-        parts: [{ text: `Translate from ${LANGUAGES[from].name} to ${LANGUAGES[to].name}:\n${text}` }],
-      }],
-      generationConfig: { temperature: 0.2 },
-    }),
+      { role: 'user', content: `Translate from ${LANGUAGES[from].name} to ${LANGUAGES[to].name}:\n${text}` },
+    ],
+  };
+  if (model.startsWith('openai/gpt-oss')) body.reasoning_effort = 'low'; // keep it fast
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    signal: AbortSignal.timeout(Number(process.env.GROQ_TIMEOUT_MS) || 2500),
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+    body: JSON.stringify(body),
   });
-  if (!res.ok) throw new Error(`Gemini ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  // Groq reports the key's limits on every response; keep them for /api/usage.
+  const h = (name) => res.headers.get(name);
+  if (h('x-ratelimit-limit-requests')) {
+    Object.assign(usage.groqLimits, {
+      requestsPerDay: Number(h('x-ratelimit-limit-requests')),
+      requestsLeft: Number(h('x-ratelimit-remaining-requests')),
+      tokensPerMinute: Number(h('x-ratelimit-limit-tokens')),
+      checkedAt: new Date().toISOString(),
+    });
+  }
+  if (!res.ok) throw new Error(`Groq ${res.status}: ${(await res.text()).slice(0, 200)}`);
   const data = await res.json();
-  return (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('').trim();
+  rollDay();
+  usage.groqTokens += data.usage?.total_tokens || 0;
+  return (data.choices?.[0]?.message?.content || '').trim();
+}
+
+// ---------- usage today (India time) ----------
+// Counts reset at midnight IST and on server restart. Groq's own "requests
+// left" number comes from Groq itself, so it is always accurate.
+const usage = { day: '', calls: {}, failed: {}, fallbacks: 0, cacheHits: 0, groqTokens: 0, groqLimits: {} };
+function rollDay() {
+  const day = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  if (usage.day !== day) Object.assign(usage, { day, calls: {}, failed: {}, fallbacks: 0, cacheHits: 0, groqTokens: 0 });
+}
+rollDay();
+// field is 'calls' or 'failed'; look it up AFTER rollDay so a new day's counts aren't lost
+function bump(field, name) { rollDay(); usage[field][name] = (usage[field][name] || 0) + 1; }
+
+function getUsage() {
+  rollDay();
+  return {
+    day: usage.day,
+    translator: process.env.TRANSLATOR || 'mock',
+    captions: process.env.TRANSLATOR_LIVE || process.env.TRANSLATOR || 'mock',
+    calls: usage.calls,
+    failed: usage.failed,
+    fallbacks: usage.fallbacks,
+    cacheHits: usage.cacheHits,
+    groqTokens: usage.groqTokens,
+    groqLimits: usage.groqLimits,
+  };
 }
 
 const PROVIDERS = {
   mock: mockTranslate,
   google: googleTranslate,
-  gemini: geminiTranslate,
-  claude: claudeTranslate,
-  ollama: ollamaTranslate,
+  groq: groqTranslate,
 };
 
 function provider(name) {
   const fn = PROVIDERS[name];
-  if (!fn) throw new Error(`Unknown translator "${name}"`);
+  if (!fn) throw new Error(`Unknown translator "${name}" (use: ${Object.keys(PROVIDERS).join(', ')})`);
   return fn;
 }
 
-// Translate one sentence. options.live = true is used for live captions
-// (partial sentences while someone is still talking); those use TRANSLATOR_LIVE
-// so a fast provider can power captions even if TRANSLATOR is a slower LLM.
-// If the main provider fails, TRANSLATOR_FALLBACK (if set) is tried.
 // Small cache: live captions resend the same words often, and people repeat
 // common phrases. Fewer requests = less chance of being rate-limited.
 const cache = new Map();
 const CACHE_MAX = 1000;
 
+// Translate one sentence. options.live = true is used for live captions
+// (partial sentences while someone is still talking); those use TRANSLATOR_LIVE
+// so a fast provider can power captions even if TRANSLATOR is slower.
+// If the main provider fails, TRANSLATOR_FALLBACK (if set) is tried.
 async function translate(text, from, to, options = {}) {
   if (!text || from === to) return text;
   const main = process.env.TRANSLATOR || 'mock';
   const name = (options.live && process.env.TRANSLATOR_LIVE) || main;
   const key = `${name}|${from}|${to}|${text}`;
-  if (cache.has(key)) return cache.get(key);
+  if (cache.has(key)) { rollDay(); usage.cacheHits++; return cache.get(key); }
+
+  // The listener must only ever hear their own language. If a translator
+  // returns the sentence untranslated (e.g. Hindi for an English listener),
+  // count it as a failure so the fallback translates it instead.
+  const checked = async (n) => {
+    const out = await provider(n)(text, from, to);
+    if (n !== 'mock' && !isInLanguage(out, to)) {
+      throw new Error(`${n} answered in the wrong language: "${String(out).slice(0, 60)}"`);
+    }
+    return out;
+  };
 
   let result;
   try {
-    result = await provider(name)(text, from, to);
+    result = await checked(name);
+    bump('calls', name);
   } catch (err) {
+    bump('failed', name);
     const fallback = process.env.TRANSLATOR_FALLBACK;
-    // Captions are best-effort: don't spend the fallback's quota on them.
+    // Captions are best-effort: don't spend extra requests on them.
     if (!fallback || fallback === name || options.live) throw err;
     console.warn(`${name} failed (${err.message}); using ${fallback}`);
-    result = await provider(fallback)(text, from, to);
+    result = await checked(fallback);
+    bump('calls', fallback);
+    usage.fallbacks++;
   }
   if (result) {
     cache.set(key, result);
@@ -176,4 +159,4 @@ async function translate(text, from, to, options = {}) {
   return result;
 }
 
-module.exports = { translate };
+module.exports = { translate, getUsage };

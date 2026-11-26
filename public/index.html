@@ -68,6 +68,11 @@
         <p id="noFriends" class="hint">No friends yet. Add someone by their phone number or username. They need to accept your request.</p>
         <p id="pendingOut" class="hint"></p>
       </div>
+
+      <div class="card">
+        <h2>Translation usage today</h2>
+        <ul id="usage" class="usage"><li class="hint">Loading…</li></ul>
+      </div>
     </section>
 
     <!-- ===== In a call ===== -->
@@ -117,7 +122,7 @@
     </div>
   </div>
 
-  <audio id="remoteAudio" autoplay playsinline></audio>
+  <audio id="remoteAudio" autoplay playsinline muted></audio>
   <script src="app.js"></script>
 </body>
 </html>

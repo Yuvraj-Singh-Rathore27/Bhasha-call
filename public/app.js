@@ -137,6 +137,7 @@ function enterApp() {
   renderMe();
   connectWs();
   loadFriends();
+  loadUsage();
 }
 
 function renderMe() {
@@ -227,6 +228,25 @@ function handle(msg) {
     case 'error': toast('⚠️ ' + msg.error); break;
   }
 }
+
+// ---------- usage today --------------------------------------------------------
+async function loadUsage() {
+  let u;
+  try { u = await api('/api/usage'); } catch { return; }
+  const n = (x) => Number(x || 0).toLocaleString('en-IN');
+  const lim = u.groqLimits || {};
+  const rows = [];
+  if (u.translator === 'groq' || u.calls.groq || lim.requestsPerDay) {
+    rows.push(`Groq (spoken sentences): ${n(u.calls.groq)} today` +
+      (lim.requestsPerDay ? ` · ${n(lim.requestsLeft)} of ${n(lim.requestsPerDay)} left` : ''));
+  }
+  rows.push(`Google (live captions${u.translator === 'groq' ? ' + backup' : ''}): ${n(u.calls.google)} today`);
+  if (u.fallbacks) rows.push(`Backup used ${n(u.fallbacks)} time${u.fallbacks === 1 ? '' : 's'} (Groq was slow or at its limit)`);
+  if (u.cacheHits) rows.push(`Answered from memory (free): ${n(u.cacheHits)}`);
+  if (lim.tokensPerMinute) rows.push(`Groq speed limit: about ${n(Math.floor(lim.tokensPerMinute / 180))} sentences per minute`);
+  $('usage').replaceChildren(...rows.map((t) => el('li', {}, t)));
+}
+setInterval(() => { if (me && !call) loadUsage(); }, 60000);
 
 // ---------- friends ----------------------------------------------------------
 async function loadFriends() {
@@ -415,6 +435,7 @@ function endCallLocal(text) {
   show('callView', false);
   show('homeView', Boolean(me));
   renderFriends();
+  if (me) loadUsage();
   if (text) toast(text);
 }
 
@@ -425,7 +446,7 @@ function createPeer() {
   pc.ontrack = (e) => {
     const audio = $('remoteAudio');
     audio.srcObject = e.streams[0];
-    audio.volume = Number($('origVol').value);
+    applyOriginalVoice();
     audio.play().catch(() => {});
   };
   pc.onicecandidate = (e) => {
@@ -467,7 +488,17 @@ async function onRtc(data) {
   }
 }
 
-$('origVol').oninput = () => { $('remoteAudio').volume = Number($('origVol').value); };
+// The friend's real voice (in THEIR language). Off by default, so each person
+// hears only the translation in their own language. Setting volume is not
+// enough: iPhones ignore audio.volume, so we also mute and disable the track.
+function applyOriginalVoice() {
+  const v = Number($('origVol').value);
+  const audio = $('remoteAudio');
+  audio.volume = v;
+  audio.muted = v === 0;
+  pc?.getReceivers().forEach((r) => { if (r.track?.kind === 'audio') r.track.enabled = v > 0; });
+}
+$('origVol').oninput = applyOriginalVoice;
 
 $('muteBtn').onclick = () => {
   micMuted = !micMuted;

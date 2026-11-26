@@ -6,7 +6,7 @@ Any speech translator, from this demo to a production app, is built from three s
 | Step | What it does | In v0.1 | Production options |
 |---|---|---|---|
 | **STT** (speech-to-text / ASR) | Bengali audio → Bengali text | Chrome Web Speech API (`bn-IN`) | Streaming ASR APIs with Indian-language models (e.g. Google Cloud STT, Azure Speech, Sarvam AI, AI4Bharat/Bhashini models, Whisper-family) |
-| **MT** (machine translation) | Bengali text → Hindi text | Google (free, no key), Claude API, Ollama, or a mock | Claude / other LLMs, Google Translate, IndicTrans2 |
+| **MT** (machine translation) | Bengali text → Hindi text | Groq (free tier) for sentences, Google (free, no key) for live captions and backup, or a mock for tests | Claude / other LLMs, Google Translate, IndicTrans2 |
 | **TTS** (text-to-speech) | Hindi text → Hindi audio | Browser `speechSynthesis` (`hi-IN`) | Cloud neural TTS with Indian voices, voice cloning |
 
 ## Data flow
@@ -42,6 +42,7 @@ The same path runs in reverse when B speaks.
 | `DELETE /api/friends/:id` | – | remove a friend |
 | `GET /api/ice` | – | `{ iceServers }` for `RTCPeerConnection` |
 | `GET /api/languages` | – | the language registry |
+| `GET /api/usage` | – | translations made today per provider, cache hits, backups used, and Groq's real limits (`requestsPerDay`, `requestsLeft`, `tokensPerMinute`) |
 
 ## WebSocket protocol (`/ws?token=<token>`, JSON messages)
 
@@ -88,7 +89,8 @@ The same path runs in reverse when B speaks.
 - **Quick finish:** if your words stop changing for about 1 s, the browser finalises the sentence at once instead of waiting for Chrome's own pause detection, which can wait a long time when there is background noise. The final sentence is then spoken aloud.
 - **Survives network blips:** if a phone's connection to the server drops mid-call, the voice keeps flowing over WebRTC and the call is held for a grace period while the app reconnects and sends `call:resume`.
 - **No echo loops:** browser speech recognition has no echo cancellation, so it hears the translation the phone's own speaker plays. Three guards: (1) the server (`src/echo.js`) drops mic text that matches what that user heard in the last 15 s, or the same sentence repeated within 5 s; (2) the app ignores the mic while a translation plays, for 0.7 s after, and while the friend is talking (walkie-talkie style); (3) the friend's original voice is off by default, because playing it on a loudspeaker causes feedback screech.
-- **Fallback:** if the main translator (e.g. Gemini) fails or is slow, `TRANSLATOR_FALLBACK` is used.
+- **Only your own language:** the friend's original voice is muted at the source (iPhones ignore volume), and every translation is checked to be in the listener's script (`isInLanguage` in `src/languages.js`). If a translator answers in the wrong language, the fallback translates it instead.
+- **Fallback:** if the main translator (Groq) fails or is slower than `GROQ_TIMEOUT_MS`, `TRANSLATOR_FALLBACK` is used.
 
 ## Known trade-offs
 - Sentence-level means the listener waits for the speaker to pause. Latency is roughly 1–3 s.

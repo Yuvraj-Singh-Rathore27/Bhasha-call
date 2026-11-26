@@ -9,7 +9,7 @@ const crypto = require('crypto');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 const { LANGUAGES } = require('./languages');
-const { translate } = require('./translator');
+const { translate, getUsage } = require('./translator');
 const store = require('./store');
 const echo = require('./echo');
 
@@ -43,6 +43,10 @@ function auth(req, res, next) {
 }
 
 app.get('/api/languages', (_req, res) => res.json(LANGUAGES));
+
+// How many translations were made today, and how much of Groq's free daily
+// limit is left (Groq reports the real number on every request).
+app.get('/api/usage', auth, (_req, res) => res.json(getUsage()));
 
 app.post('/api/register', wrap((req, res) => res.json(store.register(req.body, validLang))));
 app.post('/api/login', wrap((req, res) => res.json(store.login(req.body))));

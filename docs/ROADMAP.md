@@ -5,7 +5,7 @@ Work through the phases in order. Each phase should end with a working demo.
 ## Phase 0: Demo ✅ (this repo)
 - [x] Two users join a room by code
 - [x] Browser speech recognition in each user's language
-- [x] Server translates each sentence (mock or Claude)
+- [x] Server translates each sentence (Groq, Google, or mock)
 - [x] Listener's browser speaks the translation
 - [x] Typed fallback + chat log showing original and translated text
 - [x] End-to-end self-test

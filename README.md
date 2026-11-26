@@ -17,7 +17,7 @@ Requirements: **Node.js 18+** and **Google Chrome** (it has the best speech supp
 
 ```bash
 npm install
-cp .env.example .env        # TRANSLATOR=mock works without any API key
+cp .env.example .env        # works as-is: free Google translation, no key
 npm start                   # open http://localhost:3000
 ```
 
@@ -27,13 +27,7 @@ npm start                   # open http://localhost:3000
 
 **Calls between different networks** (mobile data, other Wi-Fi) need a TURN server. Put `TURN_URLS`, `TURN_USERNAME` and `TURN_CREDENTIAL` in `.env` (free tier at https://www.metered.ca/stun-turn). On the same Wi-Fi, STUN alone usually works.
 
-**Free real translation (Google, recommended for the demo):** in `.env`, set `TRANSLATOR=google`. It needs no key, account or download. It uses Google's public endpoint, which has rate limits, so use it for demos only.
-
-**Ollama Cloud (needs credits):** create a key at https://ollama.com/settings/keys, then in `.env` set `TRANSLATOR=ollama`, `OLLAMA_URL=https://ollama.com`, `OLLAMA_API_KEY=...` and `OLLAMA_MODEL=deepseek-v4.1-flash`.
-
-**Free local translation (Ollama):** set `OLLAMA_URL=http://localhost:11434` and leave `OLLAMA_API_KEY` empty. Install Ollama from https://ollama.com, run `ollama pull gemma3:4b`, then set `TRANSLATOR=ollama` in `.env`. The model runs on your own computer, so no API key or payment is needed. For better Indian-language quality on a stronger PC, try `OLLAMA_MODEL=gemma3:12b`.
-
-**Paid real translation (Claude):** in `.env`, set `TRANSLATOR=claude` and `ANTHROPIC_API_KEY=...`. You can get a key at https://console.anthropic.com.
+**Translation:** the default in `.env.example` is `TRANSLATOR=google`, which is free and needs no key. For more natural wording, create a free key at https://console.groq.com/keys and set `TRANSLATOR=groq` and `GROQ_API_KEY=...`. Live captions and the backup always use Google, so a call keeps working if Groq is slow or hits its free limit.
 
 **Test on two phones or laptops:** the microphone only works on `localhost` or on **HTTPS**. Expose your server with a tunnel such as `npx localtunnel --port 3000` or `ngrok http 3000`, then open that HTTPS link on both devices.
 
@@ -51,7 +45,8 @@ bhasha-call/
 ├── src/
 │   ├── server.js        ← REST API, WebSocket presence, call signaling, translation relay
 │   ├── store.js         ← users, sessions, friends (JSON file in data/)
-│   ├── translator.js    ← pluggable translators (mock, google, ollama, claude)
+│   ├── echo.js          ← echo-loop guard (drops mic text that repeats what you just heard)
+│   ├── translator.js    ← pluggable translators (groq, google, mock)
 │   ├── languages.js     ← supported languages (add more here)
 │   └── selftest.js      ← end-to-end test: sign up, befriend, call, translate, hang up
 └── public/
