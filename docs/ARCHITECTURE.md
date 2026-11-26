@@ -72,6 +72,7 @@ The same path runs in reverse when B speaks.
 | `pong` | – | reply to `ping` |
 | `call:ended` | `callId?`, `reason`, `by?`, `peer?` | `declined`, `no-answer`, `busy`, `offline`, `hangup`, `disconnected`, `answered-elsewhere` |
 | `rtc` | `callId`, `data` | WebRTC signaling from the other side |
+| `echo-ignored` | `text` | the speaker's mic picked up the translation their own phone just played, so it was not sent (echo loop guard) |
 | `self` | `text`, `lang` | echo of what the speaker said (so they can check what was recognised) |
 | `translated:partial` | `from`, `original`, `text` | live caption: translation of the sentence so far (not spoken aloud; stale ones are dropped) |
 | `translated` | `from{...user}`, `original`, `text`, `ttsLang`, `ms` | translated sentence for the listener; `ms` = server-side latency |
@@ -86,6 +87,7 @@ The same path runs in reverse when B speaks.
 - **Live captions:** while you talk, the sentence so far is translated (via `TRANSLATOR_LIVE`, default Google, which is fast) and shown to your friend as it grows.
 - **Quick finish:** if your words stop changing for about 1 s, the browser finalises the sentence at once instead of waiting for Chrome's own pause detection, which can wait a long time when there is background noise. The final sentence is then spoken aloud.
 - **Survives network blips:** if a phone's connection to the server drops mid-call, the voice keeps flowing over WebRTC and the call is held for a grace period while the app reconnects and sends `call:resume`.
+- **No echo loops:** browser speech recognition has no echo cancellation, so it hears the translation the phone's own speaker plays. Three guards: (1) the server (`src/echo.js`) drops mic text that matches what that user heard in the last 15 s, or the same sentence repeated within 5 s; (2) the app ignores the mic while a translation plays, for 0.7 s after, and while the friend is talking (walkie-talkie style); (3) the friend's original voice is off by default, because playing it on a loudspeaker causes feedback screech.
 - **Fallback:** if the main translator (e.g. Gemini) fails or is slow, `TRANSLATOR_FALLBACK` is used.
 
 ## Known trade-offs

@@ -11,6 +11,7 @@ const { WebSocketServer } = require('ws');
 const { LANGUAGES } = require('./languages');
 const { translate } = require('./translator');
 const store = require('./store');
+const echo = require('./echo');
 
 const RING_SECONDS = Number(process.env.CALL_RING_SECONDS) || 35;
 const GRACE_SECONDS = Number(process.env.CALL_RECONNECT_GRACE_SECONDS) || 20;
@@ -115,6 +116,8 @@ function endCall(call, reason, endedBy) {
   clearTimeout(call.timer);
   clearTimeout(call.graceTimer);
   calls.delete(call.id);
+  echo.forget(call.caller);
+  echo.forget(call.callee);
   userCall.delete(call.caller);
   userCall.delete(call.callee);
   const msg = { type: 'call:ended', callId: call.id, reason, by: endedBy };
@@ -209,6 +212,7 @@ const handlers = {
     const text = String(msg.text || '').trim().slice(0, 1000);
     const call = activeCallOf(ws);
     if (!text || !call) return;
+    if (echo.isEcho(ws.userId, text, { final: false })) return;
     const seq = (ws.partialSeq = (ws.partialSeq || 0) + 1);
     const peerWs = peerSocketOf(call, ws);
     const me = store.getUser(ws.userId);
@@ -225,6 +229,10 @@ const handlers = {
     const call = activeCallOf(ws);
     if (!text || !call) return;
     ws.partialSeq = (ws.partialSeq || 0) + 1; // cancel any caption still being translated
+    if (echo.isEcho(ws.userId, text)) {
+      // Their mic picked up the translation their own phone just spoke.
+      return send(ws, { type: 'echo-ignored', text });
+    }
     const peerWs = peerSocketOf(call, ws);
     const me = store.getUser(ws.userId);
     const peer = store.getUser(peerWs.userId);
@@ -232,6 +240,7 @@ const handlers = {
     send(ws, { type: 'self', text, lang: me.lang });
     try {
       const translated = await translate(text, me.lang, peer.lang);
+      echo.rememberHeard(peer.id, translated); // the listener's phone will speak this
       send(peerWs, {
         type: 'translated',
         from: store.publicUser(me),

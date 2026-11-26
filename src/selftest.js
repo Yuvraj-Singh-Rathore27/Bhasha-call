@@ -69,6 +69,11 @@ server.listen(0, async () => {
       if (msg.ttsLang !== 'hi-IN') fail('wrong TTS language ' + msg.ttsLang);
       if (msg.from.lang !== 'bn') fail('wrong source language');
       console.log('PASS: Bengali speaker reached Hindi listener ->', msg.text);
+      // B's phone speaks the translation; B's mic hears it and "says" it back.
+      sendB({ type: 'speech', text: msg.text });
+    }
+    if (msg.type === 'echo-ignored') {
+      console.log('PASS: echo of the spoken translation was blocked');
       wb.terminate(); // B's network drops in the middle of the call
     }
   });
@@ -85,6 +90,7 @@ server.listen(0, async () => {
 
   wa.on('message', (raw) => {
     const msg = JSON.parse(raw);
+    if (msg.type === 'translated') fail('echo reached A: ' + msg.text);
     if (msg.type === 'call:accepted') sendA({ type: 'rtc', callId: msg.callId, data: { sdp: { type: 'offer', sdp: 'x' } } });
     if (msg.type === 'call:peer-reconnecting') {
       console.log('PASS: call kept alive while B reconnects');

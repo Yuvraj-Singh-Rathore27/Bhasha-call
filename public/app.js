@@ -211,8 +211,15 @@ function handle(msg) {
     case 'pong': break;
     case 'rtc': rtcQueue = rtcQueue.then(() => onRtc(msg.data)).catch((e) => console.error(e)); break;
     case 'self': clearInterim(); addMsg('me', msg.text, 'You said'); break;
-    case 'translated:partial': showTheirCaption(msg.text, msg.original); break;
+    case 'translated:partial':
+      theyTalkedAt = Date.now();
+      showTheirCaption(msg.text, msg.original);
+      break;
+    case 'echo-ignored':
+      setMicStatus('🎧 Your mic picked up the translation from your speaker, so it was ignored. Headphones work best.');
+      break;
     case 'translated':
+      theyTalkedAt = Date.now();
       clearTheirCaption();
       addMsg('them', msg.text, `${msg.from.displayName} said: “${msg.original}” · ${msg.ms} ms`);
       if ($('autoSpeak').checked) speak(msg.text, msg.ttsLang);
@@ -507,6 +514,17 @@ $('typeForm').onsubmit = (e) => {
 // time when there is background noise).
 const PARTIAL_EVERY_MS = 600;
 const SETTLE_MS = 1000;
+
+// Echo protection ("walkie-talkie" mode): browser speech recognition has no
+// echo cancellation, so it hears the translation our own speaker plays and the
+// friend's original voice. Ignore the mic while those are playing.
+const ECHO_TAIL_MS = 700;        // after a translation finishes playing
+const THEM_TALKING_MS = 1200;    // after the friend's last live caption
+let ttsEndedAt = 0, theyTalkedAt = 0;
+function micShouldIgnore() {
+  const now = Date.now();
+  return ttsBusy > 0 || now - ttsEndedAt < ECHO_TAIL_MS || now - theyTalkedAt < THEM_TALKING_MS;
+}
 let partialTimer = null, lastPartialSent = '', pendingPartial = '', settleTimer = null, lastInterim = '';
 let restartDelay = 150;
 
@@ -556,11 +574,11 @@ function startRecognition() {
         if (r.isFinal) {
           const t = r[0].transcript.trim();
           resetPartials();
-          if (t) wsSend({ type: 'speech', text: t });
+          if (t && !micShouldIgnore()) wsSend({ type: 'speech', text: t });
         } else interim += r[0].transcript;
       }
       interim = interim.trim();
-      if (!interim) return clearInterim();
+      if (!interim || micShouldIgnore()) return clearInterim();
       showInterim(interim);
       queuePartial(interim);
       if (interim !== lastInterim) {
@@ -629,19 +647,30 @@ function speak(text, langCode) {
   ttsBusy++;
   stopRecognition();
   localStream?.getAudioTracks().forEach((t) => { t.enabled = false; });
-  let done = false;
+  let done = false, poll = null;
+  const startedAt = Date.now();
   const finish = () => {
     if (done) return;
     done = true;
+    clearInterval(poll);
     ttsBusy = Math.max(0, ttsBusy - 1);
+    ttsEndedAt = Date.now();
     if (ttsBusy === 0 && call?.active && !micMuted) {
-      localStream?.getAudioTracks().forEach((t) => { t.enabled = true; });
-      startRecognition();
+      // Wait for the speaker's sound (and room echo) to die down before listening again.
+      setTimeout(() => {
+        if (ttsBusy > 0 || !call?.active || micMuted) return;
+        localStream?.getAudioTracks().forEach((t) => { t.enabled = true; });
+        startRecognition();
+      }, ECHO_TAIL_MS);
     }
   };
   u.onend = finish;
   u.onerror = finish;
-  setTimeout(finish, 2000 + text.length * 120); // Chrome sometimes never fires onend
+  // Chrome sometimes never fires onend: finish only once nothing is speaking any more.
+  poll = setInterval(() => {
+    const idle = !speechSynthesis.speaking && !speechSynthesis.pending;
+    if ((idle && Date.now() - startedAt > 1500) || Date.now() - startedAt > 30000) finish();
+  }, 300);
   speechSynthesis.speak(u);
 }
 
