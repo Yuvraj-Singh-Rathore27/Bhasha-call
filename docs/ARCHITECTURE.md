@@ -41,6 +41,9 @@ The same path runs in reverse when B speaks.
 | `POST /api/friends/respond` | `userId`, `accept` | accept or decline a request |
 | `DELETE /api/friends/:id` | – | remove a friend |
 | `GET /api/ice` | – | `{ iceServers }` for `RTCPeerConnection` |
+| `GET /api/push/key` | – | `{ enabled, publicKey }` (VAPID) for Web Push |
+| `POST /api/push/subscribe` | a `PushSubscription` (JSON) | this device gets call / friend-request notifications for the logged-in user |
+| `POST /api/push/unsubscribe` | `endpoint` | stop notifications on this device (sent on log out) |
 | `GET /api/languages` | – | the language registry |
 | `GET /api/usage` | – | translations made today per provider, cache hits, backups used, and Groq's real limits (`requestsPerDay`, `requestsLeft`, `tokensPerMinute`) |
 
@@ -66,7 +69,7 @@ The same path runs in reverse when B speaks.
 | `presence` | `userId`, `online` | a friend came online or went offline |
 | `friends:changed` | – | refetch `/api/friends` |
 | `call:ringing` | `callId`, `peer` | (caller) the friend's phone is ringing |
-| `call:incoming` | `callId`, `from` | (callee) someone is calling you |
+| `call:incoming` | `callId`, `from` | (callee) someone is calling you. Also re-sent to any of the callee's devices that connect while the call is still ringing |
 | `call:accepted` | `callId`, `role` (`caller`/`callee`), `peer` | call is live; the `caller` sends the WebRTC offer |
 | `call:peer-reconnecting` | `callId` | the other side lost its connection; the call is kept for `CALL_RECONNECT_GRACE_SECONDS` (default 20) |
 | `call:resumed` | `callId` | the dropped side is back; translation continues |
@@ -83,6 +86,9 @@ The same path runs in reverse when B speaks.
 - **No audio goes to the server.** Voice goes peer-to-peer (WebRTC); only short text reaches the server, which keeps it tiny and cheap.
 - **Free STT and TTS from the browser**, so the only paid part is translation.
 - **Swappable parts.** Each block sits behind a function, so moving to production means replacing one piece at a time.
+
+## Incoming calls when the app is closed (Web Push)
+A web page can't receive anything while the phone has it in the background or the screen is off. So, on `call:invite`, the server also sends a Web Push (`src/push.js`, VAPID keys in `.env`) to every device the callee turned notifications on for. The service worker (`public/sw.js`) shows "📞 X is calling"; tapping it opens the app, which reconnects, and the server re-sends `call:incoming` for the still-ringing call. A ringing call is no longer ended when the callee goes offline: the ring timer (`CALL_RING_SECONDS`) ends it as `no-answer`, and the notification becomes "Missed call". Friends who are offline *and* have no notifications get `call:ended` with reason `offline`.
 
 ## Making it feel real-time
 - **Live captions:** while you talk, the sentence so far is translated (via `TRANSLATOR_LIVE`, default Google, which is fast) and shown to your friend as it grows.

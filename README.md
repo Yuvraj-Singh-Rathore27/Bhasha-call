@@ -46,6 +46,7 @@ bhasha-call/
 │   ├── server.js        ← REST API, WebSocket presence, call signaling, translation relay
 │   ├── store.js         ← users, sessions, friends (Postgres or JSON file)
 │   ├── db.js            ← Postgres tables and writes
+│   ├── push.js          ← push notifications for incoming calls
 │   ├── echo.js          ← echo-loop guard (drops mic text that repeats what you just heard)
 │   ├── translator.js    ← pluggable translators (groq, google, mock)
 │   ├── languages.js     ← supported languages (add more here)
@@ -53,6 +54,7 @@ bhasha-call/
 └── public/
     ├── index.html       ← log in, friends, incoming call popup, call screen
     ├── app.js           ← auth, friends, WebRTC, mic (STT), speaker (TTS)
+    ├── sw.js            ← service worker: call notifications
     └── style.css
 ```
 
@@ -61,5 +63,5 @@ bhasha-call/
 - Translation is sentence by sentence. The listener hears a synthetic voice reading each translated sentence about 1–3 seconds after the speaker pauses.
 - Speech-to-text and text-to-speech come from the browser. Quality depends on Chrome and on the voices installed on the device. Some devices have no Bengali voice; on those, the translated text is still shown.
 - Calls are one-to-one. Users and friends are saved in Postgres when `DATABASE_URL` is set, otherwise in a local JSON file (`data/db.json`).
-- The app must be open in a browser tab to receive calls (no push notifications yet).
+- To ring when the app is closed, each person taps **🔔 Turn on call notifications** once (needs `VAPID_PUBLIC_KEY`/`VAPID_PRIVATE_KEY` in `.env`). On iPhone this only works after **Share → Add to Home Screen**, opening the app from that icon.
 - On phones the microphone can be used by only one thing at a time, so by default the app does **not** send your real voice: speech recognition gets the mic, and your friend hears the translation. On a computer with headphones you can turn on "Also send my real voice".

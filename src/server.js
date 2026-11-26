@@ -12,6 +12,7 @@ const { LANGUAGES } = require('./languages');
 const { translate, getUsage } = require('./translator');
 const store = require('./store');
 const echo = require('./echo');
+const push = require('./push');
 
 const RING_SECONDS = Number(process.env.CALL_RING_SECONDS) || 35;
 const GRACE_SECONDS = Number(process.env.CALL_RECONNECT_GRACE_SECONDS) || 20;
@@ -52,6 +53,17 @@ app.post('/api/register', wrap(async (req, res) => res.json(await store.register
 app.post('/api/login', wrap(async (req, res) => res.json(await store.login(req.body))));
 app.post('/api/logout', auth, wrap(async (req, res) => { await store.logout(req.token); res.json({ ok: true }); }));
 
+// Push notifications: the phone gets "X is calling" even when the app is closed.
+app.get('/api/push/key', (_req, res) => res.json({ enabled: push.enabled, publicKey: push.publicKey }));
+app.post('/api/push/subscribe', auth, wrap(async (req, res) => {
+  await store.savePushSub(req.user.id, req.body);
+  res.json({ ok: true });
+}));
+app.post('/api/push/unsubscribe', auth, wrap(async (req, res) => {
+  await store.deletePushSub(req.body.endpoint);
+  res.json({ ok: true });
+}));
+
 app.get('/api/me', auth, (req, res) => res.json(store.publicUser(req.user)));
 app.patch('/api/me', auth, wrap(async (req, res) => {
   const user = await store.updateUser(req.user.id, req.body, validLang);
@@ -67,6 +79,10 @@ app.get('/api/friends', auth, wrap(async (req, res) => {
 app.post('/api/friends/request', auth, wrap(async (req, res) => {
   const result = await store.sendRequest(req.user.id, req.body.username);
   notify(result.user.id, { type: 'friends:changed' });
+  if (result.status === 'sent') {
+    push.pushTo(result.user.id, { type: 'friend-request', from: req.user.displayName }, { ttl: 24 * 3600, urgency: 'normal' })
+      .catch((e) => console.warn('push failed:', e.message));
+  }
   res.json(result);
 }));
 app.post('/api/friends/respond', auth, wrap(async (req, res) => {
@@ -125,6 +141,11 @@ function endCall(call, reason, endedBy) {
   userCall.delete(call.caller);
   userCall.delete(call.callee);
   const msg = { type: 'call:ended', callId: call.id, reason, by: endedBy };
+  if (call.state === 'ringing') {
+    // Replace the "is calling" notification with "Missed call" (or remove it).
+    push.pushTo(call.callee, { type: 'call-ended', callId: call.id, from: call.callerName, missed: reason !== 'declined' }, { ttl: 600 })
+      .catch((e) => console.warn('push failed:', e.message));
+  }
   send(call.callerWs, msg);
   if (call.calleeWs) send(call.calleeWs, msg);
   else notify(call.callee, msg); // still ringing on every tab of the callee
@@ -156,7 +177,8 @@ const handlers = {
       return handlers['call:accept'](ws, { callId: ringingForMe.id });
     }
     if (userCall.has(me.id)) return send(ws, { type: 'call:ended', reason: 'already-in-call', peer: store.publicUser(to) });
-    if (!isOnline(to.id)) return send(ws, { type: 'call:ended', reason: 'offline', peer: store.publicUser(to) });
+    const canPush = push.enabled && (await store.pushSubsFor(to.id)).length > 0;
+    if (!isOnline(to.id) && !canPush) return send(ws, { type: 'call:ended', reason: 'offline', peer: store.publicUser(to) });
     if (userCall.has(to.id)) return send(ws, { type: 'call:ended', reason: 'busy', peer: store.publicUser(to) });
 
     const call = { id: crypto.randomUUID(), caller: me.id, callee: to.id, callerWs: ws, calleeWs: null, state: 'ringing' };
@@ -165,7 +187,14 @@ const handlers = {
     userCall.set(me.id, call.id);
     userCall.set(to.id, call.id);
     send(ws, { type: 'call:ringing', callId: call.id, peer: store.publicUser(to) });
-    notify(to.id, { type: 'call:incoming', callId: call.id, from: store.publicUser(me) });
+    call.callerName = me.displayName;
+    call.callerPublic = store.publicUser(me);
+    notify(to.id, { type: 'call:incoming', callId: call.id, from: call.callerPublic });
+    // Also wake their phone up, in case the app is closed or in the background.
+    if (canPush) {
+      push.pushTo(to.id, { type: 'call', callId: call.id, from: me.displayName }, { ttl: RING_SECONDS })
+        .catch((e) => console.warn('push failed:', e.message));
+    }
   },
 
   async 'call:accept'(ws, msg) {
@@ -299,6 +328,10 @@ function onAuthenticated(ws, user) {
   sockets.get(user.id).add(ws);
   if (firstSocket) notifyFriends(user.id, { type: 'presence', userId: user.id, online: true });
   send(ws, { type: 'hello', user: store.publicUser(user) });
+  const ringing = calls.get(userCall.get(user.id));
+  if (ringing && ringing.state === 'ringing' && ringing.callee === user.id) {
+    send(ws, { type: 'call:incoming', callId: ringing.id, from: ringing.callerPublic });
+  }
 
   // keep-alive so proxies/tunnels don't drop idle sockets
   ws.isAlive = true;
@@ -335,8 +368,6 @@ function onAuthenticated(ws, user) {
     }
     if (!set || set.size === 0) {
       sockets.delete(user.id);
-      // a ringing call to this user can't be answered any more
-      if (call && call.callee === user.id && call.state === 'ringing') endCall(call, 'offline');
       notifyFriends(user.id, { type: 'presence', userId: user.id, online: false });
     }
   });

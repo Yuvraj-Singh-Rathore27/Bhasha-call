@@ -131,6 +131,11 @@ $('authForm').onsubmit = async (e) => {
 
 $('logoutBtn').onclick = async () => {
   if (call) hangUp();
+  // Stop this phone getting calls for the account that is logging out.
+  try {
+    const sub = await (await navigator.serviceWorker?.ready)?.pushManager.getSubscription();
+    if (sub) await api('/api/push/unsubscribe', { method: 'POST', body: { endpoint: sub.endpoint } });
+  } catch {}
   try { await api('/api/logout', { method: 'POST' }); } catch {}
   logoutLocal();
 };
@@ -151,7 +156,72 @@ function enterApp() {
   connectWs();
   loadFriends();
   loadUsage();
+  setupNotifications();
+  // Opened from a "… is calling" notification: the server re-sends the ringing
+  // call as soon as we connect, so just tidy the address bar.
+  if (location.search.includes('call=')) history.replaceState(null, '', '/');
 }
+
+// ---------- call notifications (Web Push) -------------------------------------
+// With these on, the phone shows "X is calling" even when the app is closed or
+// the screen is off. Browsers only allow asking after a tap, hence the button.
+const pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch((e) => console.warn('sw', e));
+
+function base64ToBytes(b64) {
+  const s = atob((b64 + '='.repeat((4 - (b64.length % 4)) % 4)).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+}
+
+async function subscribePush() {
+  const { enabled, publicKey } = await api('/api/push/key');
+  if (!enabled) throw new Error('Notifications are not set up on the server yet.');
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: base64ToBytes(publicKey) });
+  await api('/api/push/subscribe', { method: 'POST', body: sub.toJSON() });
+}
+
+async function setupNotifications() {
+  const say = (text, showButton) => {
+    $('notifText').textContent = text;
+    show('notifBtn', showButton);
+  };
+  if (!pushSupported) {
+    return say('This browser can’t show call notifications. Keep Bhasha Call open on screen to receive calls. (On iPhone: Share → Add to Home Screen, then open it from there.)', false);
+  }
+  const { enabled } = await api('/api/push/key').catch(() => ({ enabled: false }));
+  if (!enabled) return say('Calls ring while Bhasha Call is open on screen.', false);
+  if (Notification.permission === 'denied') {
+    return say('Notifications are blocked. Allow them in your browser’s site settings (🔒 icon next to the address) so calls can ring when the app is closed.', false);
+  }
+  if (Notification.permission === 'granted') {
+    try { await subscribePush(); return say('✅ On: your phone will ring even when Bhasha Call is closed.', false); }
+    catch (e) { return say('Could not turn on notifications: ' + e.message, true); }
+  }
+  say('Turn this on so your phone rings when a friend calls, even if Bhasha Call is closed.', true);
+}
+
+$('notifBtn').onclick = async () => {
+  try {
+    const result = await Notification.requestPermission();
+    if (result !== 'granted') return setupNotifications();
+    await subscribePush();
+    toast('🔔 Call notifications are on.');
+  } catch (e) { toast('Could not turn on notifications: ' + e.message); }
+  setupNotifications();
+};
+
+// Phones only play sound after a tap on the page. Unlock the ringtone's audio
+// on the first tap so an incoming call can actually be heard.
+function unlockAudio() {
+  try {
+    audioCtx = audioCtx || new AudioContext();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  } catch { /* no Web Audio */ }
+}
+document.addEventListener('pointerdown', unlockAudio, { passive: true });
+document.addEventListener('keydown', unlockAudio);
 
 function renderMe() {
   $('meName').textContent = me.displayName;
@@ -269,6 +339,15 @@ async function loadFriends() {
   try { friendsData = await api('/api/friends'); renderFriends(); } catch (err) { console.error(err); }
 }
 
+// Safety net: friend requests normally appear instantly (the server sends
+// "friends:changed"), but that live message can be missed, e.g. while Railway
+// switches to a new version. So also refresh every 10 s and when the app is
+// opened again.
+setInterval(() => { if (me && document.visibilityState === 'visible') loadFriends(); }, 10000);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && me) { loadFriends(); loadUsage(); }
+});
+
 function renderFriends() {
   const { friends, incoming: reqs, outgoing } = friendsData;
   friends.sort((a, b) => (b.online - a.online) || a.displayName.localeCompare(b.displayName));
@@ -279,8 +358,10 @@ function renderFriends() {
       el('div', { class: 'name' }, f.displayName),
       el('div', { class: 'muted' }, `@${f.username} · speaks ${langName(f.lang)} · ${f.online ? 'online' : 'offline'}`)),
     el('button', {
-      class: 'primary', disabled: !f.online || Boolean(call),
-      title: f.online ? `Call ${f.displayName}` : `${f.displayName} is offline`,
+      // Offline friends can still be called: their phone gets a notification
+      // if they turned call notifications on (the server says if they can't).
+      class: 'primary', disabled: Boolean(call),
+      title: `Call ${f.displayName}`,
       onclick: () => startCall(f),
     }, '📞 Call'),
     el('button', {
@@ -421,7 +502,7 @@ const END_REASONS = {
   declined: (p) => `${p} declined the call.`,
   'no-answer': (p) => `${p} didn't answer.`,
   busy: (p) => `${p} is on another call.`,
-  offline: (p) => `${p} is offline.`,
+  offline: (p) => `${p} is offline and hasn't turned on call notifications.`,
   hangup: () => 'Call ended.',
   disconnected: (p) => `Call dropped: ${p} lost internet and didn't reconnect in time.`,
   'answered-elsewhere': () => 'Answered in another tab.',
@@ -787,6 +868,7 @@ function startRingtone() {
   stopRingtone();
   try {
     audioCtx = audioCtx || new AudioContext();
+    audioCtx.resume?.();
     const ring = () => {
       navigator.vibrate?.([300, 150, 300]);
       [0, 0.25].forEach((offset) => {

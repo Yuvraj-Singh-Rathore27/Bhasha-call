@@ -37,6 +37,12 @@ CREATE TABLE IF NOT EXISTS friendships (
   friend_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   PRIMARY KEY (user_id, friend_id)
 );
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  endpoint   text PRIMARY KEY,
+  user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  sub        jsonb NOT NULL,
+  created_at bigint NOT NULL
+);
 CREATE TABLE IF NOT EXISTS friend_requests (
   from_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   to_id   uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,

@@ -38,7 +38,7 @@ function publicUser(u) {
 
 // ============ backend 1: JSON file / memory ===================================
 function jsonBackend() {
-  let db = { users: {}, sessions: {}, friends: {}, requests: [] };
+  let db = { users: {}, sessions: {}, friends: {}, requests: [], push: {} };
   let saveTimer;
   const save = () => {
     if (IN_MEMORY) return;
@@ -87,6 +87,9 @@ function jsonBackend() {
     friendsOf: (id) => (db.friends[id] || []).map((f) => db.users[f]).filter(Boolean),
     requestsTo: (id) => db.requests.filter((r) => r.to === id).map((r) => db.users[r.from]).filter(Boolean),
     requestsFrom: (id) => db.requests.filter((r) => r.from === id).map((r) => db.users[r.to]).filter(Boolean),
+    savePushSub(userId, sub) { (db.push ||= {})[sub.endpoint] = { userId, sub }; save(); },
+    deletePushSub(endpoint) { delete (db.push || {})[endpoint]; save(); },
+    pushSubsFor: (userId) => Object.values(db.push || {}).filter((p) => p.userId === userId).map((p) => p.sub),
   };
 }
 
@@ -159,6 +162,15 @@ function pgBackend() {
     friendsOf: (id) => many('SELECT u.* FROM friendships f JOIN users u ON u.id = f.friend_id WHERE f.user_id = $1', [id]),
     requestsTo: (id) => many('SELECT u.* FROM friend_requests r JOIN users u ON u.id = r.from_id WHERE r.to_id = $1 ORDER BY r.at', [id]),
     requestsFrom: (id) => many('SELECT u.* FROM friend_requests r JOIN users u ON u.id = r.to_id WHERE r.from_id = $1 ORDER BY r.at', [id]),
+    savePushSub: (userId, sub) => pg.query(
+      `INSERT INTO push_subscriptions (endpoint, user_id, sub, created_at) VALUES ($1,$2,$3,$4)
+       ON CONFLICT (endpoint) DO UPDATE SET user_id = $2, sub = $3`,
+      [sub.endpoint, userId, sub, Date.now()],
+    ),
+    deletePushSub: (endpoint) => pg.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [endpoint]),
+    pushSubsFor: async (userId) => (UUID_RE.test(userId)
+      ? (await pg.query('SELECT sub FROM push_subscriptions WHERE user_id = $1', [userId])).rows.map((r) => r.sub)
+      : []),
   };
 }
 
@@ -250,7 +262,17 @@ async function listFriends(meId) {
   return { friends: friends.map(publicUser), incoming: incoming.map(publicUser), outgoing: outgoing.map(publicUser) };
 }
 
+// ---------- push notifications (incoming calls when the app is closed) --------
+async function savePushSub(userId, sub) {
+  if (!sub || typeof sub.endpoint !== 'string' || !/^https:\/\//.test(sub.endpoint) || !sub.keys?.p256dh || !sub.keys?.auth) {
+    throw new StoreError('Bad push subscription');
+  }
+  await B.savePushSub(userId, { endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } });
+}
+const deletePushSub = async (endpoint) => B.deletePushSub(String(endpoint || ''));
+const pushSubsFor = async (userId) => B.pushSubsFor(userId);
+
 module.exports = {
-  init, StoreError, publicUser, getUser, register, login, logout, userByToken, updateUser,
+  init, StoreError, savePushSub, deletePushSub, pushSubsFor, publicUser, getUser, register, login, logout, userByToken, updateUser,
   areFriends, sendRequest, respondRequest, removeFriend, friendIds, listFriends,
 };

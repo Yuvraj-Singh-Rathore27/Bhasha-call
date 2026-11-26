@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Bhasha Call – speak your language, be understood</title>
   <link rel="stylesheet" href="style.css" />
+  <link rel="manifest" href="manifest.json" />
+  <meta name="theme-color" content="#0f766e" />
 </head>
 <body>
   <main>
@@ -55,6 +57,12 @@
           <input type="checkbox" id="realVoice" />
           Also send my real voice during calls (computer + headphones only; on phones it stops speech recognition)
         </label>
+      </div>
+
+      <div class="card">
+        <h2>Call notifications</h2>
+        <p id="notifText" class="hint">Checking…</p>
+        <button id="notifBtn" class="primary hidden">🔔 Turn on call notifications</button>
       </div>
 
       <div class="card">

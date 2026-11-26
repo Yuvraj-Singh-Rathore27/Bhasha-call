@@ -6,6 +6,8 @@ process.env.TRANSLATOR = 'mock';
 process.env.TRANSLATOR_LIVE = 'mock';
 process.env.TRANSLATOR_FALLBACK = '';
 process.env.DB_FILE = ':memory:';
+process.env.DATABASE_URL = '';      // never touch a real database
+process.env.VAPID_PUBLIC_KEY = '';  // never send real push notifications
 const WebSocket = require('ws');
 const { server } = require('./server');
 
@@ -126,10 +128,36 @@ require('./store').init().then(() => server.listen(0, async () => {
         if (accepted.a.callId !== accepted.b.callId) fail('crossed call: two different calls');
         if (accepted.a.role === accepted.b.role) fail('crossed call: both got the same role');
         console.log('PASS: both called each other at once -> one call, connected');
-        process.exit(0);
+        ca.send(JSON.stringify({ type: 'call:end', callId: accepted.a.callId }));
+        setTimeout(lateJoin, 200);
       }
     };
     ca.on('message', check('a'));
     cb.on('message', check('b'));
+  }
+
+  // 4) B's phone (re)connects while A's call is already ringing: it must still ring.
+  function lateJoin() {
+    const la = new WebSocket(wsUrl + a.token);
+    const lb = new WebSocket(wsUrl + b.token);
+    let open = 0;
+    const onOpen = () => { if (++open === 2) setTimeout(() => la.send(JSON.stringify({ type: 'call:invite', to: b.user.id })), 100); };
+    la.on('open', onOpen);
+    lb.on('open', onOpen);
+    lb.on('message', (raw) => {
+      if (JSON.parse(raw).type !== 'call:incoming') return;
+      const late = new WebSocket(wsUrl + b.token); // e.g. phone woke up / reopened the app
+      late.on('message', (raw2) => {
+        const msg = JSON.parse(raw2);
+        if (msg.type !== 'call:incoming') return;
+        if (msg.from.username !== 'anik') fail('late join: wrong caller');
+        console.log('PASS: a phone that connects while the call is ringing still rings');
+        process.exit(0);
+      });
+    });
+    la.on('message', (raw) => {
+      const msg = JSON.parse(raw);
+      if (msg.type === 'call:ended') fail('late join: call ended ' + msg.reason);
+    });
   }
 }));

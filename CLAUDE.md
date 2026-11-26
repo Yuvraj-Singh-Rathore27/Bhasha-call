@@ -18,6 +18,8 @@ Bhasha Call is a voice-calling app where two people who speak different language
 | `src/server.js` | HTTP static server, WebSocket `/ws`, rooms (max 2), message routing |
 | `src/store.js` | Users, sessions, friends (all functions async). Postgres when `DATABASE_URL` is set, else a JSON file |
 | `src/db.js` | Postgres connection, tables, transactions, one-time import from the old JSON file |
+| `src/push.js` | Web Push (VAPID): wakes the callee's phone for calls and friend requests |
+| `public/sw.js` | Service worker: shows call / missed-call / friend-request notifications, opens the app on tap |
 | `src/echo.js` | Echo-loop guard: drops mic text that repeats what the user just heard |
 | `src/translator.js` | `translate(text, from, to)`. Providers are chosen with the `TRANSLATOR` env var |
 | `src/languages.js` | Language registry: key → `{ code (BCP-47), name, native }` |
