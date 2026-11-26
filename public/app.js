@@ -229,6 +229,9 @@ function handle(msg) {
   }
 }
 
+$('realVoice').checked = sendRealVoice();
+$('realVoice').onchange = () => localStorage.setItem('realVoice', $('realVoice').checked ? '1' : '0');
+
 // ---------- usage today --------------------------------------------------------
 async function loadUsage() {
   let u;
@@ -313,10 +316,19 @@ $('addForm').onsubmit = async (e) => {
 };
 
 // ---------- calling ----------------------------------------------------------
+// Sending my real voice over WebRTC is OFF by default: on Android phones the
+// microphone can be used by only one thing at a time, and if WebRTC holds it,
+// speech recognition hears nothing (so nothing gets translated). With it off,
+// speech recognition has the mic to itself; the friend hears the translation.
+const sendRealVoice = () => localStorage.getItem('realVoice') === '1';
+
 async function prepareMedia() {
-  localStream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-  });
+  localStream = null;
+  if (sendRealVoice()) {
+    localStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  }
   iceServers = (await api('/api/ice')).iceServers;
 }
 
@@ -326,7 +338,7 @@ async function startCall(friend) {
   openCallView();
   setCallStatus('Calling…');
   try { await prepareMedia(); }
-  catch (err) { return endCallLocal('Microphone access is needed to call. ' + err.message); }
+  catch (err) { return endCallLocal('Could not start the call: ' + err.message); }
   if (!call) return; // hung up while asking for mic
   wsSend({ type: 'call:invite', to: friend.id });
 }
@@ -353,7 +365,7 @@ $('acceptBtn').onclick = async () => {
   try { await prepareMedia(); }
   catch (err) {
     wsSend({ type: 'call:decline', callId });
-    return endCallLocal('Microphone access is needed to answer. ' + err.message);
+    return endCallLocal('Could not answer the call: ' + err.message);
   }
   if (!call) return;
   createPeer(); // ready before the caller's offer arrives
@@ -373,7 +385,8 @@ async function onAccepted(msg) {
   call.active = true;
   call.peer = msg.peer; // fresh language info
   renderCallLangs();
-  setCallStatus('Connecting audio…');
+  if (localStream) setCallStatus('Connecting audio…');
+  else startCallTimer();
   startRecognition();
   acquireWakeLock();
   if (call.role === 'caller') {
@@ -442,7 +455,9 @@ function endCallLocal(text) {
 // ---------- WebRTC -----------------------------------------------------------
 function createPeer() {
   pc = new RTCPeerConnection({ iceServers });
-  localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+  if (localStream) localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+  // Not sending my voice: still offer to RECEIVE the friend's, in case they send theirs.
+  else if (call.role === 'caller') pc.addTransceiver('audio', { direction: 'recvonly' });
   pc.ontrack = (e) => {
     const audio = $('remoteAudio');
     audio.srcObject = e.streams[0];
@@ -457,7 +472,7 @@ function createPeer() {
     if (pc.connectionState === 'connected') { if (!callTimer) startCallTimer(); }
     if (pc.connectionState === 'failed') {
       // e.g. switched Wi-Fi <-> mobile data: renegotiate a new network path.
-      setCallStatus('Voice link lost. Reconnecting audio…');
+      if (localStream) setCallStatus('Voice link lost. Reconnecting audio…');
       if (call.role === 'caller') restartIce();
     }
   };
@@ -557,7 +572,7 @@ $('typeForm').onsubmit = (e) => {
 // finalised right away instead of waiting for Chrome (which can wait a long
 // time when there is background noise).
 const PARTIAL_EVERY_MS = 600;
-const SETTLE_MS = 1000;
+const SETTLE_MS = 1800; // only a safety net for noisy rooms; Chrome usually finishes sooner
 
 // Echo protection ("walkie-talkie" mode): browser speech recognition has no
 // echo cancellation, so it hears the translation our own speaker plays and the

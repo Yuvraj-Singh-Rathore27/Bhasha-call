@@ -9,7 +9,7 @@
 ```
 🎤 A speaks English → [Browser STT en-IN] → text → [Server: translate en→hi] → [B's browser TTS hi-IN] → 🔊 B hears Hindi
 ```
-The real voice also flows peer-to-peer over WebRTC at low volume, so you still hear tone and emotion.
+Optionally (computer + headphones), the real voice can also flow peer-to-peer over WebRTC.
 
 ## Run it (5 minutes)
 
@@ -61,4 +61,4 @@ bhasha-call/
 - Speech-to-text and text-to-speech come from the browser. Quality depends on Chrome and on the voices installed on the device. Some devices have no Bengali voice; on those, the translated text is still shown.
 - Calls are one-to-one. Users and friends are saved in a local JSON file (`data/db.json`), not a real database.
 - The app must be open in a browser tab to receive calls (no push notifications yet).
-- On Android Chrome, speech recognition and the call can fight over the microphone. Desktop Chrome works best.
+- On phones the microphone can be used by only one thing at a time, so by default the app does **not** send your real voice: speech recognition gets the mic, and your friend hears the translation. On a computer with headphones you can turn on "Also send my real voice".

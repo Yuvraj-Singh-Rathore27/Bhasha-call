@@ -36,8 +36,10 @@ function similarity(a, b) {
 
 function matches(norm, other) {
   if (similarity(norm, other) >= SIMILAR) return true;
-  // a partial piece of a longer played sentence ("आप कैसे" inside "आप कैसे हो")
-  return norm.length >= 4 && other.includes(norm);
+  // A long piece of a played sentence (the mic caught only part of it).
+  // Short replies like "आ रहे हो" are NOT treated as echoes, even if those
+  // words appeared in what the user just heard.
+  return norm.length >= 10 && other.includes(norm) && norm.length >= other.length * 0.5;
 }
 
 function recent(map, userId, windowMs) {
