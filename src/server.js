@@ -13,6 +13,10 @@ const { translate } = require('./translator');
 const store = require('./store');
 
 const RING_SECONDS = Number(process.env.CALL_RING_SECONDS) || 35;
+const GRACE_SECONDS = Number(process.env.CALL_RECONNECT_GRACE_SECONDS) || 20;
+
+// Never let one bad request take the whole server (and every call) down.
+process.on('unhandledRejection', (err) => console.error('unhandledRejection:', err));
 const validLang = (l) => Boolean(LANGUAGES[l]);
 
 // ---------- HTTP API ----------------------------------------------------------
@@ -109,6 +113,7 @@ function isOnline(userId) { return (sockets.get(userId)?.size || 0) > 0; }
 function endCall(call, reason, endedBy) {
   if (!calls.has(call.id)) return;
   clearTimeout(call.timer);
+  clearTimeout(call.graceTimer);
   calls.delete(call.id);
   userCall.delete(call.caller);
   userCall.delete(call.callee);
@@ -172,6 +177,23 @@ const handlers = {
     const call = calls.get(msg.callId);
     if (call && (call.caller === ws.userId || call.callee === ws.userId)) endCall(call, 'hangup', ws.userId);
   },
+
+  // The app lost its connection during a call and has reconnected.
+  'call:resume'(ws, msg) {
+    const call = calls.get(msg.callId);
+    const side = call && (call.caller === ws.userId ? 'callerWs' : call.callee === ws.userId ? 'calleeWs' : null);
+    if (!call || !side || call.state !== 'active') {
+      return send(ws, { type: 'call:ended', callId: msg.callId, reason: 'disconnected' });
+    }
+    call[side] = ws;
+    const otherWs = side === 'callerWs' ? call.calleeWs : call.callerWs;
+    if (call.callerWs && call.calleeWs) clearTimeout(call.graceTimer);
+    send(ws, { type: 'call:resumed', callId: call.id });
+    send(otherWs, { type: 'call:resumed', callId: call.id });
+  },
+
+  // App-level heartbeat from the browser; keeps proxies from closing the socket.
+  ping(ws) { send(ws, { type: 'pong' }); },
 
   // WebRTC offer / answer / ICE candidate, passed straight to the other side.
   rtc(ws, msg) {
@@ -242,6 +264,7 @@ wss.on('connection', (ws, req) => {
   ws.on('pong', () => { ws.isAlive = true; });
 
   ws.on('message', async (raw) => {
+    ws.isAlive = true;
     let msg;
     try { msg = JSON.parse(raw); } catch { return; }
     const handler = handlers[msg.type];
@@ -250,12 +273,27 @@ wss.on('connection', (ws, req) => {
     }
   });
 
-  ws.on('close', () => {
+  ws.on('error', (err) => console.warn(`ws error for @${user.username}:`, err.message));
+
+  ws.on('close', (code, reason) => {
+    console.log(`ws closed for @${user.username} (code ${code}${reason?.length ? ', ' + reason : ''})`);
     const set = sockets.get(user.id);
     set?.delete(ws);
-    // end a call this socket was part of
     const call = calls.get(userCall.get(user.id));
-    if (call && (call.callerWs === ws || call.calleeWs === ws)) endCall(call, 'disconnected', user.id);
+    if (call && (call.callerWs === ws || call.calleeWs === ws)) {
+      if (call.state === 'active') {
+        // Don't hang up on a short network blip: the voice keeps flowing over
+        // WebRTC; give the app GRACE seconds to reconnect and send call:resume.
+        const side = call.callerWs === ws ? 'callerWs' : 'calleeWs';
+        call[side] = null;
+        const otherWs = side === 'callerWs' ? call.calleeWs : call.callerWs;
+        send(otherWs, { type: 'call:peer-reconnecting', callId: call.id });
+        clearTimeout(call.graceTimer);
+        call.graceTimer = setTimeout(() => endCall(call, 'disconnected', user.id), GRACE_SECONDS * 1000);
+      } else {
+        endCall(call, 'disconnected', user.id); // caller left while ringing
+      }
+    }
     if (!set || set.size === 0) {
       sockets.delete(user.id);
       // a ringing call to this user can't be answered any more
@@ -265,13 +303,16 @@ wss.on('connection', (ws, req) => {
   });
 });
 
+// Ping every 15 s; drop a socket only after 3 silent rounds (~45 s), so a
+// briefly frozen phone tab isn't cut off.
 const pingTimer = setInterval(() => {
   wss.clients.forEach((ws) => {
-    if (!ws.isAlive) return ws.terminate();
+    ws.missed = ws.isAlive === false ? (ws.missed || 0) + 1 : 0;
+    if (ws.missed >= 3) return ws.terminate();
     ws.isAlive = false;
     ws.ping();
   });
-}, 30000);
+}, 15000);
 wss.on('close', () => clearInterval(pingTimer));
 
 const PORT = process.env.PORT || 3000;

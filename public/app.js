@@ -154,17 +154,38 @@ $('myLang').onchange = async () => {
 };
 
 // ---------- websocket --------------------------------------------------------
+// If the connection to the server drops during a call, the voice keeps going
+// over WebRTC; we reconnect fast and send call:resume so translation continues.
+let heartbeat = null, reconnectDelay = 500;
 function connectWs() {
   if (ws) return;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`);
   ws.onmessage = (e) => handle(JSON.parse(e.data));
+  ws.onopen = () => {
+    reconnectDelay = 500;
+    clearInterval(heartbeat);
+    heartbeat = setInterval(() => wsSend({ type: 'ping' }), 15000);
+    if (call?.active && call.id) wsSend({ type: 'call:resume', callId: call.id });
+  };
   ws.onclose = (e) => {
     ws = null;
-    if (call) endCallLocal('Connection lost. Call ended.');
-    if (e.code === 4001) return logoutLocal();
-    if (token) setTimeout(() => { if (token) { connectWs(); loadFriends(); } }, 2000);
+    clearInterval(heartbeat);
+    console.warn('server connection closed', e.code, e.reason);
+    if (e.code === 4001) { if (call) endCallLocal(); return logoutLocal(); }
+    if (call?.active) setCallNotice('⏳ Your connection dropped. Reconnecting…');
+    else if (call) endCallLocal('Connection lost. Call ended.');
+    if (token) setTimeout(() => { if (token) { connectWs(); loadFriends(); } }, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, 4000);
   };
+}
+
+// A temporary message shown instead of the call timer (e.g. reconnecting).
+function setCallNotice(text) {
+  if (!call) return;
+  call.notice = text || null;
+  if (text) setCallStatus(text);
+  else if (!callTimer) setCallStatus('Connecting audio…');
 }
 
 function handle(msg) {
@@ -181,6 +202,13 @@ function handle(msg) {
     case 'call:incoming': onIncoming(msg); break;
     case 'call:accepted': onAccepted(msg); break;
     case 'call:ended': onEnded(msg); break;
+    case 'call:peer-reconnecting':
+      if (call?.id === msg.callId) setCallNotice(`⏳ ${call.peer.displayName}'s connection dropped. Waiting for them to come back…`);
+      break;
+    case 'call:resumed':
+      if (call?.id === msg.callId) { setCallNotice(null); startRecognition(); }
+      break;
+    case 'pong': break;
     case 'rtc': rtcQueue = rtcQueue.then(() => onRtc(msg.data)).catch((e) => console.error(e)); break;
     case 'self': clearInterim(); addMsg('me', msg.text, 'You said'); break;
     case 'translated:partial': showTheirCaption(msg.text, msg.original); break;
@@ -334,7 +362,7 @@ const END_REASONS = {
   busy: (p) => `${p} is on another call.`,
   offline: (p) => `${p} is offline.`,
   hangup: () => 'Call ended.',
-  disconnected: () => 'Call dropped (connection lost).',
+  disconnected: (p) => `Call dropped: ${p} lost internet and didn't reconnect in time.`,
   'answered-elsewhere': () => 'Answered in another tab.',
 };
 
@@ -457,6 +485,7 @@ function startCallTimer() {
   const start = Date.now();
   const tick = () => {
     const s = Math.floor((Date.now() - start) / 1000);
+    if (call?.notice) return setCallStatus(call.notice);
     setCallStatus(`🟢 ${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`);
   };
   tick();

@@ -1,6 +1,7 @@
 // End-to-end self-test with the mock translator (no API key, no microphone).
 // Two users sign up, become friends, A calls B, B accepts, WebRTC signaling is
-// relayed, and A's Bengali sentence reaches B translated for Hindi.
+// relayed, A's Bengali sentence reaches B translated for Hindi, B's connection
+// drops and comes back without ending the call, then B hangs up.
 process.env.TRANSLATOR = 'mock';
 process.env.TRANSLATOR_LIVE = 'mock';
 process.env.TRANSLATOR_FALLBACK = '';
@@ -68,13 +69,28 @@ server.listen(0, async () => {
       if (msg.ttsLang !== 'hi-IN') fail('wrong TTS language ' + msg.ttsLang);
       if (msg.from.lang !== 'bn') fail('wrong source language');
       console.log('PASS: Bengali speaker reached Hindi listener ->', msg.text);
-      sendB({ type: 'call:end', callId });
+      wb.terminate(); // B's network drops in the middle of the call
     }
   });
+
+  // B comes back on a new connection and resumes the same call.
+  function reconnectB() {
+    const wb2 = new WebSocket(wsUrl + b.token);
+    wb2.on('open', () => wb2.send(JSON.stringify({ type: 'call:resume', callId })));
+    wb2.on('message', (raw) => {
+      const msg = JSON.parse(raw);
+      if (msg.type === 'call:resumed') wb2.send(JSON.stringify({ type: 'call:end', callId }));
+    });
+  }
 
   wa.on('message', (raw) => {
     const msg = JSON.parse(raw);
     if (msg.type === 'call:accepted') sendA({ type: 'rtc', callId: msg.callId, data: { sdp: { type: 'offer', sdp: 'x' } } });
+    if (msg.type === 'call:peer-reconnecting') {
+      console.log('PASS: call kept alive while B reconnects');
+      reconnectB();
+    }
+    if (msg.type === 'call:resumed') console.log('PASS: call resumed after B reconnected');
     if (msg.type === 'call:ended') {
       if (msg.reason !== 'hangup') fail('wrong end reason ' + msg.reason);
       console.log('PASS: hang up reached the other side');

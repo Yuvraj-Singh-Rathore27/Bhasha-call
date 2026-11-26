@@ -52,6 +52,8 @@ The same path runs in reverse when B speaks.
 | `call:accept` | `callId` | answer a ringing call |
 | `call:decline` | `callId` | reject a ringing call |
 | `call:end` | `callId` | hang up (or cancel while ringing) |
+| `call:resume` | `callId` | after a reconnect: re-attach this connection to the ongoing call |
+| `ping` | – | heartbeat every 15 s (keeps proxies from closing the socket) |
 | `rtc` | `callId`, `data` (`{sdp}` or `{candidate}`) | WebRTC signaling, relayed to the other side |
 | `speech:partial` | `text` | the sentence so far while the speaker is still talking (sent about every 600 ms) for live captions |
 | `speech` | `text` | one finished sentence from the speaker (only during an active call) |
@@ -65,6 +67,9 @@ The same path runs in reverse when B speaks.
 | `call:ringing` | `callId`, `peer` | (caller) the friend's phone is ringing |
 | `call:incoming` | `callId`, `from` | (callee) someone is calling you |
 | `call:accepted` | `callId`, `peer` | call is live; the caller now sends the WebRTC offer |
+| `call:peer-reconnecting` | `callId` | the other side lost its connection; the call is kept for `CALL_RECONNECT_GRACE_SECONDS` (default 20) |
+| `call:resumed` | `callId` | the dropped side is back; translation continues |
+| `pong` | – | reply to `ping` |
 | `call:ended` | `callId?`, `reason`, `by?`, `peer?` | `declined`, `no-answer`, `busy`, `offline`, `hangup`, `disconnected`, `answered-elsewhere` |
 | `rtc` | `callId`, `data` | WebRTC signaling from the other side |
 | `self` | `text`, `lang` | echo of what the speaker said (so they can check what was recognised) |
@@ -80,6 +85,7 @@ The same path runs in reverse when B speaks.
 ## Making it feel real-time
 - **Live captions:** while you talk, the sentence so far is translated (via `TRANSLATOR_LIVE`, default Google, which is fast) and shown to your friend as it grows.
 - **Quick finish:** if your words stop changing for about 1 s, the browser finalises the sentence at once instead of waiting for Chrome's own pause detection, which can wait a long time when there is background noise. The final sentence is then spoken aloud.
+- **Survives network blips:** if a phone's connection to the server drops mid-call, the voice keeps flowing over WebRTC and the call is held for a grace period while the app reconnects and sends `call:resume`.
 - **Fallback:** if the main translator (e.g. Gemini) fails or is slow, `TRANSLATOR_FALLBACK` is used.
 
 ## Known trade-offs
