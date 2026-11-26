@@ -89,6 +89,18 @@ function setAuthMode(isSignup) {
   $('authPass').autocomplete = signup ? 'new-password' : 'current-password';
   $('authError').textContent = '';
 }
+// Show / hide the password while typing it.
+function setPasswordVisible(visible) {
+  $('authPass').type = visible ? 'text' : 'password';
+  $('pwToggle').textContent = visible ? '🙈 Hide' : '👁 Show';
+  $('pwToggle').setAttribute('aria-pressed', visible);
+  $('pwToggle').setAttribute('aria-label', visible ? 'Hide password' : 'Show password');
+}
+$('pwToggle').onclick = () => {
+  setPasswordVisible($('authPass').type === 'password');
+  $('authPass').focus();
+};
+
 $('tabLogin').onclick = () => setAuthMode(false);
 $('tabSignup').onclick = () => setAuthMode(true);
 
@@ -110,6 +122,7 @@ $('authForm').onsubmit = async (e) => {
     me = res.user;
     localStorage.setItem('token', token);
     $('authPass').value = '';
+    setPasswordVisible(false);
     enterApp();
   } catch (err) {
     $('authError').textContent = err.message;
@@ -381,7 +394,12 @@ $('declineBtn').onclick = () => {
 };
 
 async function onAccepted(msg) {
-  if (!call || call.id !== msg.callId) return;
+  if (!call) return;
+  // We both pressed Call at once: the server joined us to the friend's call,
+  // so take its id and our role in it (we're the one answering).
+  if (!call.id && msg.role) { call.id = msg.callId; call.role = msg.role; }
+  if (call.id !== msg.callId) return;
+  if (msg.role) call.role = msg.role;
   call.active = true;
   call.peer = msg.peer; // fresh language info
   renderCallLangs();
@@ -394,6 +412,8 @@ async function onAccepted(msg) {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     wsSend({ type: 'rtc', callId: call.id, data: { sdp: pc.localDescription } });
+  } else if (!pc) {
+    createPeer(); // answering via a crossed call: be ready for the friend's offer
   }
 }
 
@@ -405,6 +425,8 @@ const END_REASONS = {
   hangup: () => 'Call ended.',
   disconnected: (p) => `Call dropped: ${p} lost internet and didn't reconnect in time.`,
   'answered-elsewhere': () => 'Answered in another tab.',
+  'not-friends': () => 'You can only call friends.',
+  'already-in-call': () => 'You are already in a call.',
 };
 
 function onEnded(msg) {

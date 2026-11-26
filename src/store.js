@@ -1,12 +1,17 @@
-// Tiny JSON-file store for users, sessions and friendships.
-// Good enough for a demo; swap for a real database (MySQL, Postgres) later.
+// Store for users, sessions and friendships.
+// Reads come from memory (fast). Changes are saved to:
+//   - Postgres, when DATABASE_URL is set (production; see src/db.js), or
+//   - a JSON file (DB_FILE, default data/db.json) for local development.
 // Set DB_FILE=:memory: to keep everything in memory (used by the self-test).
+// Call `await init()` once before serving requests.
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const pg = require('./db');
 
 const FILE = process.env.DB_FILE || path.join(__dirname, '..', 'data', 'db.json');
 const IN_MEMORY = FILE === ':memory:';
+const USE_PG = pg.enabled && !IN_MEMORY;
 
 // users: id -> { id, username, displayName, lang, salt, hash, createdAt }
 // sessions: token -> userId
@@ -14,14 +19,37 @@ const IN_MEMORY = FILE === ':memory:';
 // requests: [{ from, to, at }]  (pending friend requests)
 let db = { users: {}, sessions: {}, friends: {}, requests: [] };
 
-if (!IN_MEMORY && fs.existsSync(FILE)) {
-  try { db = { ...db, ...JSON.parse(fs.readFileSync(FILE, 'utf8')) }; }
-  catch (e) { console.error('Could not read', FILE, e.message); }
+function readJsonFile() {
+  if (IN_MEMORY || !fs.existsSync(FILE)) return null;
+  try { return { users: {}, sessions: {}, friends: {}, requests: [], ...JSON.parse(fs.readFileSync(FILE, 'utf8')) }; }
+  catch (e) { console.error('Could not read', FILE, e.message); return null; }
+}
+
+async function init() {
+  if (!USE_PG) {
+    db = readJsonFile() || db;
+    console.log(IN_MEMORY ? 'Storage: in memory (test mode)' : `Storage: JSON file ${FILE}`);
+    return;
+  }
+  await pg.connect();
+  db = await pg.loadAll();
+  // First start on Postgres: bring over users from the old JSON file, if any.
+  // Only when DB_FILE is set explicitly (e.g. /data/db.json on Railway), so a
+  // developer's local test users are never copied into the live database.
+  if (Object.keys(db.users).length === 0 && process.env.DB_FILE) {
+    const old = readJsonFile();
+    if (old && Object.keys(old.users).length) {
+      await pg.importAll(old);
+      db = await pg.loadAll();
+      console.log(`Storage: imported ${Object.keys(db.users).length} users from ${FILE} into Postgres`);
+    }
+  }
+  console.log(`Storage: Postgres (${Object.keys(db.users).length} users)`);
 }
 
 let saveTimer;
 function save() {
-  if (IN_MEMORY) return;
+  if (IN_MEMORY || USE_PG) return; // Postgres changes are written per change below
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     fs.mkdirSync(path.dirname(FILE), { recursive: true });
@@ -64,6 +92,7 @@ function newSession(userId) {
   const token = crypto.randomBytes(32).toString('hex');
   db.sessions[token] = userId;
   save();
+  if (USE_PG) pg.write('INSERT INTO sessions (token, user_id, created_at) VALUES ($1, $2, $3)', [token, userId, Date.now()]);
   return token;
 }
 
@@ -89,6 +118,12 @@ function register({ username, password, displayName, lang }, validLang) {
   db.users[user.id] = user;
   db.friends[user.id] = [];
   save();
+  if (USE_PG) {
+    pg.write(
+      'INSERT INTO users (id, username, display_name, lang, salt, hash, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+      [user.id, user.username, user.displayName, user.lang, user.salt, user.hash, user.createdAt],
+    );
+  }
   return { user: publicUser(user), token: newSession(user.id) };
 }
 
@@ -102,7 +137,11 @@ function login({ username, password }) {
   return { user: publicUser(user), token: newSession(user.id) };
 }
 
-function logout(token) { delete db.sessions[token]; save(); }
+function logout(token) {
+  delete db.sessions[token];
+  save();
+  if (USE_PG) pg.write('DELETE FROM sessions WHERE token = $1', [token]);
+}
 
 function userByToken(token) {
   const id = token && db.sessions[token];
@@ -117,6 +156,7 @@ function updateUser(id, { lang, displayName }, validLang) {
   }
   if (displayName !== undefined) u.displayName = String(displayName).trim().slice(0, 40) || u.username;
   save();
+  if (USE_PG) pg.write('UPDATE users SET lang = $2, display_name = $3 WHERE id = $1', [u.id, u.lang, u.displayName]);
   return publicUser(u);
 }
 
@@ -127,6 +167,10 @@ function makeFriends(a, b) {
   db.friends[a] = [...new Set([...(db.friends[a] || []), b])];
   db.friends[b] = [...new Set([...(db.friends[b] || []), a])];
   db.requests = db.requests.filter((r) => !((r.from === a && r.to === b) || (r.from === b && r.to === a)));
+  if (USE_PG) {
+    pg.write('INSERT INTO friendships VALUES ($1, $2), ($2, $1) ON CONFLICT DO NOTHING', [a, b]);
+    pg.write('DELETE FROM friend_requests WHERE (from_id = $1 AND to_id = $2) OR (from_id = $2 AND to_id = $1)', [a, b]);
+  }
 }
 
 // Returns 'sent' or 'friends' (if they had already asked you, it auto-accepts).
@@ -141,8 +185,10 @@ function sendRequest(fromId, username) {
     return { status: 'friends', user: publicUser(target) };
   }
   if (!db.requests.some((r) => r.from === fromId && r.to === target.id)) {
-    db.requests.push({ from: fromId, to: target.id, at: Date.now() });
+    const at = Date.now();
+    db.requests.push({ from: fromId, to: target.id, at });
     save();
+    if (USE_PG) pg.write('INSERT INTO friend_requests VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [fromId, target.id, at]);
   }
   return { status: 'sent', user: publicUser(target) };
 }
@@ -151,7 +197,10 @@ function respondRequest(meId, fromId, accept) {
   const exists = db.requests.some((r) => r.from === fromId && r.to === meId);
   if (!exists) throw new StoreError('No such friend request', 404);
   if (accept) makeFriends(meId, fromId);
-  else db.requests = db.requests.filter((r) => !(r.from === fromId && r.to === meId));
+  else {
+    db.requests = db.requests.filter((r) => !(r.from === fromId && r.to === meId));
+    if (USE_PG) pg.write('DELETE FROM friend_requests WHERE from_id = $1 AND to_id = $2', [fromId, meId]);
+  }
   save();
 }
 
@@ -159,6 +208,7 @@ function removeFriend(meId, otherId) {
   db.friends[meId] = (db.friends[meId] || []).filter((id) => id !== otherId);
   db.friends[otherId] = (db.friends[otherId] || []).filter((id) => id !== meId);
   save();
+  if (USE_PG) pg.write('DELETE FROM friendships WHERE (user_id = $1 AND friend_id = $2) OR (user_id = $2 AND friend_id = $1)', [meId, otherId]);
 }
 
 function friendIds(id) { return db.friends[id] || []; }
@@ -172,6 +222,6 @@ function listFriends(meId) {
 }
 
 module.exports = {
-  StoreError, publicUser, getUser, register, login, logout, userByToken, updateUser,
+  init, StoreError, publicUser, getUser, register, login, logout, userByToken, updateUser,
   areFriends, sendRequest, respondRequest, removeFriend, friendIds, listFriends,
 };

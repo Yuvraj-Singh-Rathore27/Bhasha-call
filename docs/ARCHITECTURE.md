@@ -25,7 +25,7 @@ Any speech translator, from this demo to a production app, is built from three s
 The same path runs in reverse when B speaks.
 
 ## Accounts, friends and calls (v0.2)
-- Users sign up with a username, password and **the language they speak**. Data is saved in `data/db.json` (`src/store.js`); passwords are hashed with scrypt.
+- Users sign up with a username, password and **the language they speak**. Data lives in Postgres when `DATABASE_URL` is set (tables `users`, `sessions`, `friendships`, `friend_requests`; see `src/db.js`), otherwise in `data/db.json`. The store keeps a copy in memory for fast reads and writes every change to the database in order. Passwords are hashed with scrypt.
 - Friends: send a request by username; the other user accepts. Only friends can call each other.
 - Calls: the server rings the friend, then relays WebRTC offer/answer/ICE so the **real voice** flows peer-to-peer (STUN/TURN from `.env`). At the same time each browser runs speech recognition in its owner's language, and the server translates each sentence for the listener, whose browser speaks it aloud. The original voice plays at low volume by default (slider in the call screen).
 
@@ -49,7 +49,7 @@ The same path runs in reverse when B speaks.
 **Client → Server**
 | type | fields | meaning |
 |---|---|---|
-| `call:invite` | `to` (userId) | ring a friend |
+| `call:invite` | `to` (userId) | ring a friend. If that friend is already ringing you, this answers their call instead (both pressed Call at once) |
 | `call:accept` | `callId` | answer a ringing call |
 | `call:decline` | `callId` | reject a ringing call |
 | `call:end` | `callId` | hang up (or cancel while ringing) |
@@ -67,11 +67,11 @@ The same path runs in reverse when B speaks.
 | `friends:changed` | – | refetch `/api/friends` |
 | `call:ringing` | `callId`, `peer` | (caller) the friend's phone is ringing |
 | `call:incoming` | `callId`, `from` | (callee) someone is calling you |
-| `call:accepted` | `callId`, `peer` | call is live; the caller now sends the WebRTC offer |
+| `call:accepted` | `callId`, `role` (`caller`/`callee`), `peer` | call is live; the `caller` sends the WebRTC offer |
 | `call:peer-reconnecting` | `callId` | the other side lost its connection; the call is kept for `CALL_RECONNECT_GRACE_SECONDS` (default 20) |
 | `call:resumed` | `callId` | the dropped side is back; translation continues |
 | `pong` | – | reply to `ping` |
-| `call:ended` | `callId?`, `reason`, `by?`, `peer?` | `declined`, `no-answer`, `busy`, `offline`, `hangup`, `disconnected`, `answered-elsewhere` |
+| `call:ended` | `callId?`, `reason`, `by?`, `peer?` | `declined`, `no-answer`, `busy`, `offline`, `hangup`, `disconnected`, `answered-elsewhere`, `not-friends`, `already-in-call` |
 | `rtc` | `callId`, `data` | WebRTC signaling from the other side |
 | `echo-ignored` | `text` | the speaker's mic picked up the translation their own phone just played, so it was not sent (echo loop guard) |
 | `self` | `text`, `lang` | echo of what the speaker said (so they can check what was recognised) |

@@ -28,7 +28,12 @@
       <form id="authForm" class="form">
         <label>Phone number or username <input id="authUser" autocomplete="username" required placeholder="e.g. +919876543210 or yuvraj" /></label>
         <label class="signupOnly hidden">Your name <input id="authName" placeholder="Shown to your friends" /></label>
-        <label>Password <input id="authPass" type="password" autocomplete="current-password" required minlength="6" /></label>
+        <label>Password
+          <span class="pwWrap">
+            <input id="authPass" type="password" autocomplete="current-password" required minlength="6" />
+            <button type="button" id="pwToggle" class="pwToggle" aria-label="Show password" aria-pressed="false">👁 Show</button>
+          </span>
+        </label>
         <label class="signupOnly hidden">The language you speak
           <select id="authLang"></select>
           <span class="hint">Your microphone listens for this language, and your friends' words are translated into it.</span>

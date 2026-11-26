@@ -146,8 +146,16 @@ const handlers = {
   'call:invite'(ws, msg) {
     const me = store.getUser(ws.userId);
     const to = store.getUser(msg.to);
-    if (!to || !store.areFriends(me.id, to.id)) return send(ws, { type: 'error', error: 'You can only call friends' });
-    if (userCall.has(me.id)) return send(ws, { type: 'error', error: 'You are already in a call' });
+    if (!to || !store.areFriends(me.id, to.id)) {
+      return send(ws, { type: 'call:ended', reason: 'not-friends', peer: store.publicUser(to) });
+    }
+    // Both pressed Call at the same moment: the friend's call is already
+    // ringing for me, so calling them back just answers it.
+    const ringingForMe = calls.get(userCall.get(me.id));
+    if (ringingForMe && ringingForMe.state === 'ringing' && ringingForMe.caller === to.id && ringingForMe.callee === me.id) {
+      return handlers['call:accept'](ws, { callId: ringingForMe.id });
+    }
+    if (userCall.has(me.id)) return send(ws, { type: 'call:ended', reason: 'already-in-call', peer: store.publicUser(to) });
     if (!isOnline(to.id)) return send(ws, { type: 'call:ended', reason: 'offline', peer: store.publicUser(to) });
     if (userCall.has(to.id)) return send(ws, { type: 'call:ended', reason: 'busy', peer: store.publicUser(to) });
 
@@ -171,8 +179,9 @@ const handlers = {
     (sockets.get(call.callee) || []).forEach((s) => {
       if (s !== ws) send(s, { type: 'call:ended', callId: call.id, reason: 'answered-elsewhere' });
     });
-    send(call.callerWs, { type: 'call:accepted', callId: call.id, peer: store.publicUser(store.getUser(call.callee)) });
-    send(ws, { type: 'call:accepted', callId: call.id, peer: store.publicUser(store.getUser(call.caller)) });
+    // `role` tells each app who sends the WebRTC offer (needed when both called at once).
+    send(call.callerWs, { type: 'call:accepted', callId: call.id, role: 'caller', peer: store.publicUser(store.getUser(call.callee)) });
+    send(ws, { type: 'call:accepted', callId: call.id, role: 'callee', peer: store.publicUser(store.getUser(call.caller)) });
   },
 
   'call:decline'(ws, msg) {
@@ -343,9 +352,14 @@ if (require.main === module) {
   };
   server.on('error', onListenError);
   wss.on('error', () => {}); // already reported by the server handler above
-  server.listen(PORT, () => {
-    console.log(`Bhasha Call running on http://localhost:${PORT}  (translator: ${process.env.TRANSLATOR || 'mock'})`);
-  });
+  store.init()
+    .then(() => server.listen(PORT, () => {
+      console.log(`Bhasha Call running on http://localhost:${PORT}  (translator: ${process.env.TRANSLATOR || 'mock'})`);
+    }))
+    .catch((err) => {
+      console.error('Could not open the database:', err.message);
+      process.exit(1);
+    });
 }
 
 module.exports = { server };

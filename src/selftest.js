@@ -12,7 +12,7 @@ const { server } = require('./server');
 const fail = (m) => { console.error('FAIL:', m); process.exit(1); };
 setTimeout(() => fail('timeout'), 8000);
 
-server.listen(0, async () => {
+require('./store').init().then(() => server.listen(0, async () => {
   const base = `http://localhost:${server.address().port}`;
   const post = async (path, body, token) => {
     const res = await fetch(base + path, {
@@ -100,7 +100,36 @@ server.listen(0, async () => {
     if (msg.type === 'call:ended') {
       if (msg.reason !== 'hangup') fail('wrong end reason ' + msg.reason);
       console.log('PASS: hang up reached the other side');
-      process.exit(0);
+      crossedCall();
     }
   });
-});
+
+  // 3) Both press Call at the same moment: they must end up in ONE call.
+  function crossedCall() {
+    const ca = new WebSocket(wsUrl + a.token);
+    const cb = new WebSocket(wsUrl + b.token);
+    const accepted = {};
+    let open = 0;
+    const onOpen = () => {
+      if (++open < 2) return;
+      ca.send(JSON.stringify({ type: 'call:invite', to: b.user.id }));
+      cb.send(JSON.stringify({ type: 'call:invite', to: a.user.id }));
+    };
+    ca.on('open', onOpen);
+    cb.on('open', onOpen);
+    const check = (who) => (raw) => {
+      const msg = JSON.parse(raw);
+      if (msg.type === 'error' || (msg.type === 'call:ended' && msg.reason !== 'hangup')) fail(`crossed call: ${who} got ${raw}`);
+      if (msg.type !== 'call:accepted') return;
+      accepted[who] = msg;
+      if (accepted.a && accepted.b) {
+        if (accepted.a.callId !== accepted.b.callId) fail('crossed call: two different calls');
+        if (accepted.a.role === accepted.b.role) fail('crossed call: both got the same role');
+        console.log('PASS: both called each other at once -> one call, connected');
+        process.exit(0);
+      }
+    };
+    ca.on('message', check('a'));
+    cb.on('message', check('b'));
+  }
+}));
