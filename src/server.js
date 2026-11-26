@@ -25,22 +25,22 @@ const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
-const wrap = (fn) => (req, res) => {
-  try { fn(req, res); } catch (e) {
+const wrap = (fn) => async (req, res, next) => {
+  try { await fn(req, res, next); } catch (e) {
     if (e instanceof store.StoreError) return res.status(e.status).json({ error: e.message });
     console.error(e);
     res.status(500).json({ error: 'Server error' });
   }
 };
 
-function auth(req, res, next) {
+const auth = wrap(async (req, res, next) => {
   const token = (req.get('authorization') || '').replace(/^Bearer /, '');
-  const user = store.userByToken(token);
+  const user = await store.userByToken(token);
   if (!user) return res.status(401).json({ error: 'Not logged in' });
   req.user = user;
   req.token = token;
   next();
-}
+});
 
 app.get('/api/languages', (_req, res) => res.json(LANGUAGES));
 
@@ -48,34 +48,34 @@ app.get('/api/languages', (_req, res) => res.json(LANGUAGES));
 // limit is left (Groq reports the real number on every request).
 app.get('/api/usage', auth, (_req, res) => res.json(getUsage()));
 
-app.post('/api/register', wrap((req, res) => res.json(store.register(req.body, validLang))));
-app.post('/api/login', wrap((req, res) => res.json(store.login(req.body))));
-app.post('/api/logout', auth, wrap((req, res) => { store.logout(req.token); res.json({ ok: true }); }));
+app.post('/api/register', wrap(async (req, res) => res.json(await store.register(req.body, validLang))));
+app.post('/api/login', wrap(async (req, res) => res.json(await store.login(req.body))));
+app.post('/api/logout', auth, wrap(async (req, res) => { await store.logout(req.token); res.json({ ok: true }); }));
 
 app.get('/api/me', auth, (req, res) => res.json(store.publicUser(req.user)));
-app.patch('/api/me', auth, wrap((req, res) => {
-  const user = store.updateUser(req.user.id, req.body, validLang);
-  store.friendIds(user.id).forEach((id) => notify(id, { type: 'friends:changed' }));
+app.patch('/api/me', auth, wrap(async (req, res) => {
+  const user = await store.updateUser(req.user.id, req.body, validLang);
+  (await store.friendIds(user.id)).forEach((id) => notify(id, { type: 'friends:changed' }));
   res.json(user);
 }));
 
-app.get('/api/friends', auth, (req, res) => {
-  const data = store.listFriends(req.user.id);
+app.get('/api/friends', auth, wrap(async (req, res) => {
+  const data = await store.listFriends(req.user.id);
   data.friends = data.friends.map((f) => ({ ...f, online: isOnline(f.id) }));
   res.json(data);
-});
-app.post('/api/friends/request', auth, wrap((req, res) => {
-  const result = store.sendRequest(req.user.id, req.body.username);
+}));
+app.post('/api/friends/request', auth, wrap(async (req, res) => {
+  const result = await store.sendRequest(req.user.id, req.body.username);
   notify(result.user.id, { type: 'friends:changed' });
   res.json(result);
 }));
-app.post('/api/friends/respond', auth, wrap((req, res) => {
-  store.respondRequest(req.user.id, req.body.userId, Boolean(req.body.accept));
+app.post('/api/friends/respond', auth, wrap(async (req, res) => {
+  await store.respondRequest(req.user.id, req.body.userId, Boolean(req.body.accept));
   notify(req.body.userId, { type: 'friends:changed' });
   res.json({ ok: true });
 }));
-app.delete('/api/friends/:id', auth, wrap((req, res) => {
-  store.removeFriend(req.user.id, req.params.id);
+app.delete('/api/friends/:id', auth, wrap(async (req, res) => {
+  await store.removeFriend(req.user.id, req.params.id);
   notify(req.params.id, { type: 'friends:changed' });
   res.json({ ok: true });
 }));
@@ -143,10 +143,10 @@ function activeCallOf(ws) {
 }
 
 const handlers = {
-  'call:invite'(ws, msg) {
-    const me = store.getUser(ws.userId);
-    const to = store.getUser(msg.to);
-    if (!to || !store.areFriends(me.id, to.id)) {
+  async 'call:invite'(ws, msg) {
+    const me = await store.getUser(ws.userId);
+    const to = await store.getUser(msg.to);
+    if (!to || !(await store.areFriends(me.id, to.id))) {
       return send(ws, { type: 'call:ended', reason: 'not-friends', peer: store.publicUser(to) });
     }
     // Both pressed Call at the same moment: the friend's call is already
@@ -168,7 +168,7 @@ const handlers = {
     notify(to.id, { type: 'call:incoming', callId: call.id, from: store.publicUser(me) });
   },
 
-  'call:accept'(ws, msg) {
+  async 'call:accept'(ws, msg) {
     const call = calls.get(msg.callId);
     if (!call || call.callee !== ws.userId || call.state !== 'ringing') return;
     clearTimeout(call.timer);
@@ -180,8 +180,9 @@ const handlers = {
       if (s !== ws) send(s, { type: 'call:ended', callId: call.id, reason: 'answered-elsewhere' });
     });
     // `role` tells each app who sends the WebRTC offer (needed when both called at once).
-    send(call.callerWs, { type: 'call:accepted', callId: call.id, role: 'caller', peer: store.publicUser(store.getUser(call.callee)) });
-    send(ws, { type: 'call:accepted', callId: call.id, role: 'callee', peer: store.publicUser(store.getUser(call.caller)) });
+    const [callerUser, calleeUser] = await Promise.all([store.getUser(call.caller), store.getUser(call.callee)]);
+    send(call.callerWs, { type: 'call:accepted', callId: call.id, role: 'caller', peer: store.publicUser(calleeUser) });
+    send(ws, { type: 'call:accepted', callId: call.id, role: 'callee', peer: store.publicUser(callerUser) });
   },
 
   'call:decline'(ws, msg) {
@@ -228,8 +229,7 @@ const handlers = {
     if (echo.isEcho(ws.userId, text, { final: false })) return;
     const seq = (ws.partialSeq = (ws.partialSeq || 0) + 1);
     const peerWs = peerSocketOf(call, ws);
-    const me = store.getUser(ws.userId);
-    const peer = store.getUser(peerWs.userId);
+    const [me, peer] = await Promise.all([store.getUser(ws.userId), store.getUser(peerWs.userId)]);
     try {
       const translated = await translate(text, me.lang, peer.lang, { live: true });
       if (seq !== ws.partialSeq) return; // a newer partial or the final sentence arrived
@@ -247,8 +247,7 @@ const handlers = {
       return send(ws, { type: 'echo-ignored', text });
     }
     const peerWs = peerSocketOf(call, ws);
-    const me = store.getUser(ws.userId);
-    const peer = store.getUser(peerWs.userId);
+    const [me, peer] = await Promise.all([store.getUser(ws.userId), store.getUser(peerWs.userId)]);
     const started = Date.now();
     send(ws, { type: 'self', text, lang: me.lang });
     try {
@@ -269,33 +268,51 @@ const handlers = {
   },
 };
 
+const notifyFriends = (userId, msg) => store.friendIds(userId)
+  .then((ids) => ids.forEach((id) => notify(id, msg)))
+  .catch((e) => console.error('notify friends failed:', e.message));
+
 wss.on('connection', (ws, req) => {
   const token = new URL(req.url, 'http://x').searchParams.get('token');
-  const user = store.userByToken(token);
-  if (!user) { send(ws, { type: 'error', error: 'Not logged in' }); return ws.close(4001, 'unauthorized'); }
+  ws.on('error', (err) => console.warn('ws error:', err.message));
+  // Messages that arrive while we check the login (e.g. call:resume right
+  // after a reconnect) wait here instead of being lost.
+  const early = [];
+  ws.on('message', (raw) => {
+    ws.isAlive = true;
+    if (ws.dispatch) ws.dispatch(raw); else early.push(raw);
+  });
+  ws.flushEarly = () => early.splice(0).forEach((raw) => ws.dispatch(raw));
+  store.userByToken(token)
+    .catch((e) => { console.error('ws login check failed:', e.message); return null; })
+    .then((user) => {
+      if (!user) { send(ws, { type: 'error', error: 'Not logged in' }); return ws.close(4001, 'unauthorized'); }
+      if (ws.readyState !== ws.OPEN) return; // closed while we were checking
+      onAuthenticated(ws, user);
+    });
+});
 
+function onAuthenticated(ws, user) {
   ws.userId = user.id;
   const firstSocket = !isOnline(user.id);
   if (!sockets.has(user.id)) sockets.set(user.id, new Set());
   sockets.get(user.id).add(ws);
-  if (firstSocket) store.friendIds(user.id).forEach((id) => notify(id, { type: 'presence', userId: user.id, online: true }));
+  if (firstSocket) notifyFriends(user.id, { type: 'presence', userId: user.id, online: true });
   send(ws, { type: 'hello', user: store.publicUser(user) });
 
   // keep-alive so proxies/tunnels don't drop idle sockets
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
 
-  ws.on('message', async (raw) => {
-    ws.isAlive = true;
+  ws.dispatch = async (raw) => {
     let msg;
     try { msg = JSON.parse(raw); } catch { return; }
     const handler = handlers[msg.type];
     if (handler) {
       try { await handler(ws, msg); } catch (e) { console.error(msg.type, e); }
     }
-  });
-
-  ws.on('error', (err) => console.warn(`ws error for @${user.username}:`, err.message));
+  };
+  ws.flushEarly();
 
   ws.on('close', (code, reason) => {
     console.log(`ws closed for @${user.username} (code ${code}${reason?.length ? ', ' + reason : ''})`);
@@ -320,10 +337,10 @@ wss.on('connection', (ws, req) => {
       sockets.delete(user.id);
       // a ringing call to this user can't be answered any more
       if (call && call.callee === user.id && call.state === 'ringing') endCall(call, 'offline');
-      store.friendIds(user.id).forEach((id) => notify(id, { type: 'presence', userId: user.id, online: false }));
+      notifyFriends(user.id, { type: 'presence', userId: user.id, online: false });
     }
   });
-});
+}
 
 // Ping every 15 s; drop a socket only after 3 silent rounds (~45 s), so a
 // briefly frozen phone tab isn't cut off.

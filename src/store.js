@@ -1,8 +1,8 @@
-// Store for users, sessions and friendships.
-// Reads come from memory (fast). Changes are saved to:
-//   - Postgres, when DATABASE_URL is set (production; see src/db.js), or
-//   - a JSON file (DB_FILE, default data/db.json) for local development.
-// Set DB_FILE=:memory: to keep everything in memory (used by the self-test).
+// Store for users, sessions and friendships. Every function is async.
+//   - Postgres when DATABASE_URL is set (production; see src/db.js). Every
+//     read goes to the database, so all server copies always agree.
+//   - Otherwise a JSON file (DB_FILE, default data/db.json) for local development.
+//   - DB_FILE=:memory: keeps everything in memory (used by the self-test).
 // Call `await init()` once before serving requests.
 const fs = require('fs');
 const path = require('path');
@@ -13,52 +13,6 @@ const FILE = process.env.DB_FILE || path.join(__dirname, '..', 'data', 'db.json'
 const IN_MEMORY = FILE === ':memory:';
 const USE_PG = pg.enabled && !IN_MEMORY;
 
-// users: id -> { id, username, displayName, lang, salt, hash, createdAt }
-// sessions: token -> userId
-// friends: userId -> [userId]
-// requests: [{ from, to, at }]  (pending friend requests)
-let db = { users: {}, sessions: {}, friends: {}, requests: [] };
-
-function readJsonFile() {
-  if (IN_MEMORY || !fs.existsSync(FILE)) return null;
-  try { return { users: {}, sessions: {}, friends: {}, requests: [], ...JSON.parse(fs.readFileSync(FILE, 'utf8')) }; }
-  catch (e) { console.error('Could not read', FILE, e.message); return null; }
-}
-
-async function init() {
-  if (!USE_PG) {
-    db = readJsonFile() || db;
-    console.log(IN_MEMORY ? 'Storage: in memory (test mode)' : `Storage: JSON file ${FILE}`);
-    return;
-  }
-  await pg.connect();
-  db = await pg.loadAll();
-  // First start on Postgres: bring over users from the old JSON file, if any.
-  // Only when DB_FILE is set explicitly (e.g. /data/db.json on Railway), so a
-  // developer's local test users are never copied into the live database.
-  if (Object.keys(db.users).length === 0 && process.env.DB_FILE) {
-    const old = readJsonFile();
-    if (old && Object.keys(old.users).length) {
-      await pg.importAll(old);
-      db = await pg.loadAll();
-      console.log(`Storage: imported ${Object.keys(db.users).length} users from ${FILE} into Postgres`);
-    }
-  }
-  console.log(`Storage: Postgres (${Object.keys(db.users).length} users)`);
-}
-
-let saveTimer;
-function save() {
-  if (IN_MEMORY || USE_PG) return; // Postgres changes are written per change below
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    fs.mkdirSync(path.dirname(FILE), { recursive: true });
-    const tmp = FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(db, null, 2));
-    fs.renameSync(tmp, FILE);
-  }, 50);
-}
-
 class StoreError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
 }
@@ -66,6 +20,7 @@ class StoreError extends Error {
 // A username is either a name (letters, numbers, _ .) or a phone number
 // (optional +country code, 6-15 digits).
 const USERNAME_RE = /^(\+?[0-9]{6,15}|[a-z0-9_.]{3,20})$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // "+91 98765-43210" -> "+919876543210", "@Yuvraj" -> "yuvraj"
 function normalizeUsername(raw) {
@@ -81,29 +36,153 @@ function publicUser(u) {
   return u && { id: u.id, username: u.username, displayName: u.displayName, lang: u.lang };
 }
 
-function userByUsername(username) {
-  const name = normalizeUsername(username);
-  return Object.values(db.users).find((u) => u.username === name);
+// ============ backend 1: JSON file / memory ===================================
+function jsonBackend() {
+  let db = { users: {}, sessions: {}, friends: {}, requests: [] };
+  let saveTimer;
+  const save = () => {
+    if (IN_MEMORY) return;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      fs.mkdirSync(path.dirname(FILE), { recursive: true });
+      fs.writeFileSync(FILE + '.tmp', JSON.stringify(db, null, 2));
+      fs.renameSync(FILE + '.tmp', FILE);
+    }, 50);
+  };
+  const dropRequests = (a, b) => {
+    db.requests = db.requests.filter((r) => !((r.from === a && r.to === b) || (r.from === b && r.to === a)));
+  };
+  return {
+    async init() {
+      db = readJsonFile() || db;
+      console.log(IN_MEMORY ? 'Storage: in memory (test mode)' : `Storage: JSON file ${FILE}`);
+    },
+    getUser: (id) => db.users[id] || null,
+    userByUsername: (name) => Object.values(db.users).find((u) => u.username === name) || null,
+    userByToken: (token) => (db.sessions[token] ? db.users[db.sessions[token]] : null),
+    insertUser(u) { db.users[u.id] = u; db.friends[u.id] = []; save(); },
+    insertSession(token, userId) { db.sessions[token] = userId; save(); },
+    deleteSession(token) { delete db.sessions[token]; save(); },
+    updateUser(id, lang, displayName) {
+      Object.assign(db.users[id], { lang, displayName });
+      save();
+      return db.users[id];
+    },
+    areFriends: (a, b) => (db.friends[a] || []).includes(b),
+    hasRequest: (from, to) => db.requests.some((r) => r.from === from && r.to === to),
+    insertRequest(from, to) { db.requests.push({ from, to, at: Date.now() }); save(); },
+    deleteRequest(from, to) { db.requests = db.requests.filter((r) => !(r.from === from && r.to === to)); save(); },
+    makeFriends(a, b) {
+      db.friends[a] = [...new Set([...(db.friends[a] || []), b])];
+      db.friends[b] = [...new Set([...(db.friends[b] || []), a])];
+      dropRequests(a, b);
+      save();
+    },
+    removeFriendship(a, b) {
+      db.friends[a] = (db.friends[a] || []).filter((id) => id !== b);
+      db.friends[b] = (db.friends[b] || []).filter((id) => id !== a);
+      save();
+    },
+    friendIds: (id) => db.friends[id] || [],
+    friendsOf: (id) => (db.friends[id] || []).map((f) => db.users[f]).filter(Boolean),
+    requestsTo: (id) => db.requests.filter((r) => r.to === id).map((r) => db.users[r.from]).filter(Boolean),
+    requestsFrom: (id) => db.requests.filter((r) => r.from === id).map((r) => db.users[r.to]).filter(Boolean),
+  };
 }
 
-function getUser(id) { return db.users[id]; }
+function readJsonFile() {
+  if (IN_MEMORY || !fs.existsSync(FILE)) return null;
+  try { return { users: {}, sessions: {}, friends: {}, requests: [], ...JSON.parse(fs.readFileSync(FILE, 'utf8')) }; }
+  catch (e) { console.error('Could not read', FILE, e.message); return null; }
+}
 
-function newSession(userId) {
+// ============ backend 2: Postgres ============================================
+function pgBackend() {
+  const row = (r) => r && {
+    id: r.id, username: r.username, displayName: r.display_name, lang: r.lang,
+    salt: r.salt, hash: r.hash, createdAt: Number(r.created_at),
+  };
+  const one = async (sql, params) => row((await pg.query(sql, params)).rows[0]) || null;
+  const many = async (sql, params) => (await pg.query(sql, params)).rows.map(row);
+  return {
+    async init() {
+      await pg.connect();
+      const count = async () => Number((await pg.query('SELECT count(*) FROM users')).rows[0].count);
+      // First start on Postgres: bring over users from the old JSON file. Only when
+      // DB_FILE is set explicitly (e.g. /data/db.json on Railway), so a developer's
+      // local test users are never copied into the live database.
+      if ((await count()) === 0 && process.env.DB_FILE) {
+        const old = readJsonFile();
+        if (old && Object.keys(old.users).length) {
+          await pg.importAll(old);
+          console.log(`Storage: imported ${await count()} users from ${FILE} into Postgres`);
+        }
+      }
+      console.log(`Storage: Postgres (${await count()} users)`);
+    },
+    getUser: (id) => (UUID_RE.test(id) ? one('SELECT * FROM users WHERE id = $1', [id]) : null),
+    userByUsername: (name) => one('SELECT * FROM users WHERE username = $1', [name]),
+    userByToken: (token) => one('SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = $1', [token]),
+    async insertUser(u) {
+      try {
+        await pg.query(
+          'INSERT INTO users (id, username, display_name, lang, salt, hash, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+          [u.id, u.username, u.displayName, u.lang, u.salt, u.hash, u.createdAt],
+        );
+      } catch (e) {
+        if (e.code === '23505') throw new StoreError('That username is taken', 409); // signed up at the same moment
+        throw e;
+      }
+    },
+    insertSession: (token, userId) => pg.query('INSERT INTO sessions (token, user_id, created_at) VALUES ($1,$2,$3)', [token, userId, Date.now()]),
+    deleteSession: (token) => pg.query('DELETE FROM sessions WHERE token = $1', [token]),
+    updateUser: (id, lang, displayName) => one('UPDATE users SET lang = $2, display_name = $3 WHERE id = $1 RETURNING *', [id, lang, displayName]),
+    async areFriends(a, b) {
+      if (!UUID_RE.test(a) || !UUID_RE.test(b)) return false;
+      return (await pg.query('SELECT 1 FROM friendships WHERE user_id = $1 AND friend_id = $2', [a, b])).rowCount > 0;
+    },
+    async hasRequest(from, to) {
+      if (!UUID_RE.test(from) || !UUID_RE.test(to)) return false;
+      return (await pg.query('SELECT 1 FROM friend_requests WHERE from_id = $1 AND to_id = $2', [from, to])).rowCount > 0;
+    },
+    insertRequest: (from, to) => pg.query('INSERT INTO friend_requests VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [from, to, Date.now()]),
+    deleteRequest: (from, to) => pg.query('DELETE FROM friend_requests WHERE from_id = $1 AND to_id = $2', [from, to]),
+    makeFriends: (a, b) => pg.tx(async (q) => {
+      await q('INSERT INTO friendships VALUES ($1,$2), ($2,$1) ON CONFLICT DO NOTHING', [a, b]);
+      await q('DELETE FROM friend_requests WHERE (from_id = $1 AND to_id = $2) OR (from_id = $2 AND to_id = $1)', [a, b]);
+    }),
+    async removeFriendship(a, b) {
+      if (!UUID_RE.test(a) || !UUID_RE.test(b)) return;
+      await pg.query('DELETE FROM friendships WHERE (user_id = $1 AND friend_id = $2) OR (user_id = $2 AND friend_id = $1)', [a, b]);
+    },
+    friendIds: async (id) => (await pg.query('SELECT friend_id FROM friendships WHERE user_id = $1', [id])).rows.map((r) => r.friend_id),
+    friendsOf: (id) => many('SELECT u.* FROM friendships f JOIN users u ON u.id = f.friend_id WHERE f.user_id = $1', [id]),
+    requestsTo: (id) => many('SELECT u.* FROM friend_requests r JOIN users u ON u.id = r.from_id WHERE r.to_id = $1 ORDER BY r.at', [id]),
+    requestsFrom: (id) => many('SELECT u.* FROM friend_requests r JOIN users u ON u.id = r.to_id WHERE r.from_id = $1 ORDER BY r.at', [id]),
+  };
+}
+
+const B = USE_PG ? pgBackend() : jsonBackend();
+
+// ============ account and friend rules (same for both backends) ===============
+const init = () => B.init();
+const getUser = async (id) => (id ? B.getUser(id) : null);
+const userByToken = async (token) => (token ? B.userByToken(token) : null);
+
+async function newSession(userId) {
   const token = crypto.randomBytes(32).toString('hex');
-  db.sessions[token] = userId;
-  save();
-  if (USE_PG) pg.write('INSERT INTO sessions (token, user_id, created_at) VALUES ($1, $2, $3)', [token, userId, Date.now()]);
+  await B.insertSession(token, userId);
   return token;
 }
 
-function register({ username, password, displayName, lang }, validLang) {
+async function register({ username, password, displayName, lang }, validLang) {
   username = normalizeUsername(username);
   if (!USERNAME_RE.test(username)) {
     throw new StoreError('Use a phone number (e.g. +919876543210) or a username of 3-20 letters, numbers, _ or .');
   }
   if (String(password || '').length < 6) throw new StoreError('Password must be at least 6 characters');
   if (!validLang(lang)) throw new StoreError('Pick a language');
-  if (userByUsername(username)) throw new StoreError('That username is taken', 409);
+  if (await B.userByUsername(username)) throw new StoreError('That username is taken', 409);
 
   const salt = crypto.randomBytes(16).toString('hex');
   const user = {
@@ -115,110 +194,60 @@ function register({ username, password, displayName, lang }, validLang) {
     hash: hashPassword(password, salt),
     createdAt: Date.now(),
   };
-  db.users[user.id] = user;
-  db.friends[user.id] = [];
-  save();
-  if (USE_PG) {
-    pg.write(
-      'INSERT INTO users (id, username, display_name, lang, salt, hash, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
-      [user.id, user.username, user.displayName, user.lang, user.salt, user.hash, user.createdAt],
-    );
-  }
-  return { user: publicUser(user), token: newSession(user.id) };
+  await B.insertUser(user);
+  return { user: publicUser(user), token: await newSession(user.id) };
 }
 
-function login({ username, password }) {
-  const user = userByUsername(username);
+async function login({ username, password }) {
+  const user = await B.userByUsername(normalizeUsername(username));
   const ok = user && crypto.timingSafeEqual(
     Buffer.from(hashPassword(String(password || ''), user.salt), 'hex'),
     Buffer.from(user.hash, 'hex'),
   );
   if (!ok) throw new StoreError('Wrong username or password', 401);
-  return { user: publicUser(user), token: newSession(user.id) };
+  return { user: publicUser(user), token: await newSession(user.id) };
 }
 
-function logout(token) {
-  delete db.sessions[token];
-  save();
-  if (USE_PG) pg.write('DELETE FROM sessions WHERE token = $1', [token]);
+async function logout(token) { await B.deleteSession(token); }
+
+async function updateUser(id, { lang, displayName }, validLang) {
+  const u = await B.getUser(id);
+  if (!u) throw new StoreError('No such user', 404);
+  if (lang !== undefined && !validLang(lang)) throw new StoreError('Unknown language');
+  const newLang = lang !== undefined ? lang : u.lang;
+  const newName = displayName !== undefined ? (String(displayName).trim().slice(0, 40) || u.username) : u.displayName;
+  return publicUser(await B.updateUser(id, newLang, newName));
 }
 
-function userByToken(token) {
-  const id = token && db.sessions[token];
-  return id ? db.users[id] : null;
-}
+const areFriends = async (a, b) => B.areFriends(a, b);
 
-function updateUser(id, { lang, displayName }, validLang) {
-  const u = db.users[id];
-  if (lang !== undefined) {
-    if (!validLang(lang)) throw new StoreError('Unknown language');
-    u.lang = lang;
-  }
-  if (displayName !== undefined) u.displayName = String(displayName).trim().slice(0, 40) || u.username;
-  save();
-  if (USE_PG) pg.write('UPDATE users SET lang = $2, display_name = $3 WHERE id = $1', [u.id, u.lang, u.displayName]);
-  return publicUser(u);
-}
-
-// ---------- friends ----------------------------------------------------------
-function areFriends(a, b) { return (db.friends[a] || []).includes(b); }
-
-function makeFriends(a, b) {
-  db.friends[a] = [...new Set([...(db.friends[a] || []), b])];
-  db.friends[b] = [...new Set([...(db.friends[b] || []), a])];
-  db.requests = db.requests.filter((r) => !((r.from === a && r.to === b) || (r.from === b && r.to === a)));
-  if (USE_PG) {
-    pg.write('INSERT INTO friendships VALUES ($1, $2), ($2, $1) ON CONFLICT DO NOTHING', [a, b]);
-    pg.write('DELETE FROM friend_requests WHERE (from_id = $1 AND to_id = $2) OR (from_id = $2 AND to_id = $1)', [a, b]);
-  }
-}
-
-// Returns 'sent' or 'friends' (if they had already asked you, it auto-accepts).
-function sendRequest(fromId, username) {
-  const target = userByUsername(username);
-  if (!target) throw new StoreError('No user with that username', 404);
+// Returns { status: 'sent' | 'friends', user }. If they had already asked you, it auto-accepts.
+async function sendRequest(fromId, username) {
+  const target = await B.userByUsername(normalizeUsername(username));
+  if (!target) throw new StoreError('No user with that phone number or username', 404);
   if (target.id === fromId) throw new StoreError("You can't add yourself");
-  if (areFriends(fromId, target.id)) throw new StoreError('You are already friends');
-  if (db.requests.some((r) => r.from === target.id && r.to === fromId)) {
-    makeFriends(fromId, target.id);
-    save();
+  if (await B.areFriends(fromId, target.id)) throw new StoreError('You are already friends');
+  if (await B.hasRequest(target.id, fromId)) {
+    await B.makeFriends(fromId, target.id);
     return { status: 'friends', user: publicUser(target) };
   }
-  if (!db.requests.some((r) => r.from === fromId && r.to === target.id)) {
-    const at = Date.now();
-    db.requests.push({ from: fromId, to: target.id, at });
-    save();
-    if (USE_PG) pg.write('INSERT INTO friend_requests VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [fromId, target.id, at]);
-  }
+  await B.insertRequest(fromId, target.id);
   return { status: 'sent', user: publicUser(target) };
 }
 
-function respondRequest(meId, fromId, accept) {
-  const exists = db.requests.some((r) => r.from === fromId && r.to === meId);
-  if (!exists) throw new StoreError('No such friend request', 404);
-  if (accept) makeFriends(meId, fromId);
-  else {
-    db.requests = db.requests.filter((r) => !(r.from === fromId && r.to === meId));
-    if (USE_PG) pg.write('DELETE FROM friend_requests WHERE from_id = $1 AND to_id = $2', [fromId, meId]);
-  }
-  save();
+async function respondRequest(meId, fromId, accept) {
+  if (!(await B.hasRequest(fromId, meId))) throw new StoreError('No such friend request', 404);
+  if (accept) await B.makeFriends(meId, fromId);
+  else await B.deleteRequest(fromId, meId);
 }
 
-function removeFriend(meId, otherId) {
-  db.friends[meId] = (db.friends[meId] || []).filter((id) => id !== otherId);
-  db.friends[otherId] = (db.friends[otherId] || []).filter((id) => id !== meId);
-  save();
-  if (USE_PG) pg.write('DELETE FROM friendships WHERE (user_id = $1 AND friend_id = $2) OR (user_id = $2 AND friend_id = $1)', [meId, otherId]);
-}
+async function removeFriend(meId, otherId) { await B.removeFriendship(meId, otherId); }
 
-function friendIds(id) { return db.friends[id] || []; }
+const friendIds = async (id) => B.friendIds(id);
 
-function listFriends(meId) {
-  return {
-    friends: friendIds(meId).map((id) => publicUser(db.users[id])).filter(Boolean),
-    incoming: db.requests.filter((r) => r.to === meId).map((r) => publicUser(db.users[r.from])).filter(Boolean),
-    outgoing: db.requests.filter((r) => r.from === meId).map((r) => publicUser(db.users[r.to])).filter(Boolean),
-  };
+async function listFriends(meId) {
+  const [friends, incoming, outgoing] = await Promise.all([B.friendsOf(meId), B.requestsTo(meId), B.requestsFrom(meId)]);
+  return { friends: friends.map(publicUser), incoming: incoming.map(publicUser), outgoing: outgoing.map(publicUser) };
 }
 
 module.exports = {

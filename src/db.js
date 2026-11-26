@@ -1,6 +1,7 @@
-// Postgres persistence (used when DATABASE_URL is set).
-// The store keeps everything in memory for fast reads; every change is also
-// written here, in order, so data survives restarts and redeploys.
+// Postgres connection (used when DATABASE_URL is set).
+// The database is the single source of truth: every read and write goes
+// here, so any number of server copies (Railway redeploys, a laptop running
+// `npm start`) always see the same users, friends and requests.
 const { Pool } = require('pg');
 
 const URL = process.env.DATABASE_URL;
@@ -48,74 +49,64 @@ async function connect() {
   pool = new Pool({
     connectionString: URL,
     ssl: sslFor(URL),
-    max: 5,
+    max: 10,
     options: `-c search_path=${SCHEMA}`, // every connection uses our schema
   });
   pool.on('error', (err) => console.error('postgres pool error:', err.message));
-  await pool.query(`CREATE SCHEMA IF NOT EXISTS ${SCHEMA}`);
-  await pool.query(SCHEMA_SQL);
+  // "IF NOT EXISTS" isn't safe when two servers start at the same moment (e.g.
+  // during a redeploy), so take turns with a database-wide lock.
+  const client = await pool.connect();
+  try {
+    await client.query('SELECT pg_advisory_lock(727274)');
+    await client.query(`CREATE SCHEMA IF NOT EXISTS ${SCHEMA}`);
+    await client.query(SCHEMA_SQL);
+  } finally {
+    await client.query('SELECT pg_advisory_unlock(727274)').catch(() => {});
+    client.release();
+  }
 }
 
-// Read every table into the in-memory shape the store uses.
-async function loadAll() {
-  const db = { users: {}, sessions: {}, friends: {}, requests: [] };
-  for (const r of (await pool.query('SELECT * FROM users')).rows) {
-    db.users[r.id] = {
-      id: r.id, username: r.username, displayName: r.display_name, lang: r.lang,
-      salt: r.salt, hash: r.hash, createdAt: Number(r.created_at),
-    };
-    db.friends[r.id] = [];
-  }
-  for (const r of (await pool.query('SELECT token, user_id FROM sessions')).rows) db.sessions[r.token] = r.user_id;
-  for (const r of (await pool.query('SELECT user_id, friend_id FROM friendships')).rows) {
-    (db.friends[r.user_id] ||= []).push(r.friend_id);
-  }
-  for (const r of (await pool.query('SELECT from_id, to_id, at FROM friend_requests')).rows) {
-    db.requests.push({ from: r.from_id, to: r.to_id, at: Number(r.at) });
-  }
-  return db;
-}
+function query(sql, params = []) { return pool.query(sql, params); }
 
-// Copy a whole in-memory db (e.g. the old data/db.json) into empty tables.
-async function importAll(db) {
+// Run several statements as one all-or-nothing transaction.
+async function tx(fn) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    for (const u of Object.values(db.users)) {
-      await client.query(
-        'INSERT INTO users (id, username, display_name, lang, salt, hash, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING',
-        [u.id, u.username, u.displayName, u.lang, u.salt, u.hash, u.createdAt || Date.now()],
-      );
-    }
-    for (const [token, userId] of Object.entries(db.sessions)) {
-      if (db.users[userId]) await client.query('INSERT INTO sessions VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [token, userId, Date.now()]);
-    }
-    for (const [userId, friends] of Object.entries(db.friends)) {
-      for (const f of friends) {
-        if (db.users[userId] && db.users[f]) await client.query('INSERT INTO friendships VALUES ($1,$2) ON CONFLICT DO NOTHING', [userId, f]);
-      }
-    }
-    for (const r of db.requests) {
-      if (db.users[r.from] && db.users[r.to]) await client.query('INSERT INTO friend_requests VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [r.from, r.to, r.at]);
-    }
+    const out = await fn((sql, params = []) => client.query(sql, params));
     await client.query('COMMIT');
+    return out;
   } catch (e) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
     throw e;
   } finally {
     client.release();
   }
 }
 
-// Writes run one after another, in the order the changes happened.
-let queue = Promise.resolve();
-function write(sql, params = []) {
-  if (!pool) return;
-  queue = queue
-    .then(() => pool.query(sql, params))
-    .catch((err) => console.error('postgres write failed:', err.message, '|', sql.split('\n')[0]));
+// Copy an old JSON-file database ({ users, sessions, friends, requests }) into empty tables.
+async function importAll(db) {
+  await tx(async (q) => {
+    for (const u of Object.values(db.users)) {
+      await q(
+        'INSERT INTO users (id, username, display_name, lang, salt, hash, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING',
+        [u.id, u.username, u.displayName, u.lang, u.salt, u.hash, u.createdAt || Date.now()],
+      );
+    }
+    for (const [token, userId] of Object.entries(db.sessions || {})) {
+      if (db.users[userId]) await q('INSERT INTO sessions VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [token, userId, Date.now()]);
+    }
+    for (const [userId, friends] of Object.entries(db.friends || {})) {
+      for (const f of friends) {
+        if (db.users[userId] && db.users[f]) await q('INSERT INTO friendships VALUES ($1,$2) ON CONFLICT DO NOTHING', [userId, f]);
+      }
+    }
+    for (const r of db.requests || []) {
+      if (db.users[r.from] && db.users[r.to]) await q('INSERT INTO friend_requests VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [r.from, r.to, r.at]);
+    }
+  });
 }
-function flush() { return queue; }
-async function close() { await flush(); await pool?.end(); pool = null; }
 
-module.exports = { enabled, connect, loadAll, importAll, write, flush, close };
+async function close() { await pool?.end(); pool = null; }
+
+module.exports = { enabled, connect, query, tx, importAll, close };
