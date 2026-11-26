@@ -147,18 +147,33 @@ function provider(name) {
 // (partial sentences while someone is still talking); those use TRANSLATOR_LIVE
 // so a fast provider can power captions even if TRANSLATOR is a slower LLM.
 // If the main provider fails, TRANSLATOR_FALLBACK (if set) is tried.
+// Small cache: live captions resend the same words often, and people repeat
+// common phrases. Fewer requests = less chance of being rate-limited.
+const cache = new Map();
+const CACHE_MAX = 1000;
+
 async function translate(text, from, to, options = {}) {
   if (!text || from === to) return text;
   const main = process.env.TRANSLATOR || 'mock';
   const name = (options.live && process.env.TRANSLATOR_LIVE) || main;
+  const key = `${name}|${from}|${to}|${text}`;
+  if (cache.has(key)) return cache.get(key);
+
+  let result;
   try {
-    return await provider(name)(text, from, to);
+    result = await provider(name)(text, from, to);
   } catch (err) {
     const fallback = process.env.TRANSLATOR_FALLBACK;
-    if (!fallback || fallback === name) throw err;
+    // Captions are best-effort: don't spend the fallback's quota on them.
+    if (!fallback || fallback === name || options.live) throw err;
     console.warn(`${name} failed (${err.message}); using ${fallback}`);
-    return provider(fallback)(text, from, to);
+    result = await provider(fallback)(text, from, to);
   }
+  if (result) {
+    cache.set(key, result);
+    if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+  }
+  return result;
 }
 
 module.exports = { translate };

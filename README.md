@@ -21,7 +21,7 @@ cp .env.example .env        # TRANSLATOR=mock works without any API key
 npm start                   # open http://localhost:3000
 ```
 
-**Try it alone:** open two Chrome tabs at http://localhost:3000. Sign up as one user (e.g. speaks English) in tab 1 and another user (speaks Hindi) in tab 2. Each tab keeps its own login. Add each other by username, accept the request, then press **📞 Call**.
+**Try it alone:** open http://localhost:3000 in Chrome. Sign up as one user (e.g. speaks English) in a normal window and another user (speaks Hindi) in an **Incognito** window (logins are remembered per browser). Add each other by username, accept the request, then press **📞 Call**.
 
 **Important:** choose the language you actually **speak**. The microphone only listens for that language.
 

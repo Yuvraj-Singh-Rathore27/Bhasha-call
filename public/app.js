@@ -6,9 +6,9 @@
 // The real voice also flows peer-to-peer over WebRTC (volume slider, low by default).
 const $ = (id) => document.getElementById(id);
 
-// sessionStorage: each tab can be a different user, which makes testing with
-// two windows on one computer easy.
-let token = sessionStorage.getItem('token');
+// localStorage keeps you logged in after closing the tab. (To test two users
+// on one computer, use a normal window plus an Incognito window.)
+let token = localStorage.getItem('token');
 let me = null;
 let languages = {};
 let ws = null;
@@ -108,7 +108,7 @@ $('authForm').onsubmit = async (e) => {
     const res = await api(signup ? '/api/register' : '/api/login', { method: 'POST', body });
     token = res.token;
     me = res.user;
-    sessionStorage.setItem('token', token);
+    localStorage.setItem('token', token);
     $('authPass').value = '';
     enterApp();
   } catch (err) {
@@ -125,7 +125,7 @@ $('logoutBtn').onclick = async () => {
 function logoutLocal() {
   token = null;
   me = null;
-  sessionStorage.removeItem('token');
+  localStorage.removeItem('token');
   if (ws) { ws.onclose = null; ws.close(); ws = null; }
   showAuth();
 }
@@ -355,6 +355,7 @@ async function onAccepted(msg) {
   renderCallLangs();
   setCallStatus('Connecting audio…');
   startRecognition();
+  acquireWakeLock();
   if (call.role === 'caller') {
     createPeer();
     const offer = await pc.createOffer();
@@ -407,6 +408,8 @@ function endCallLocal(text) {
   $('remoteAudio').srcObject = null;
   pendingCandidates = [];
   clearInterval(callTimer);
+  callTimer = null;
+  releaseWakeLock();
   call = null;
   micMuted = false;
   show('callView', false);
@@ -430,11 +433,21 @@ function createPeer() {
   };
   pc.onconnectionstatechange = () => {
     if (!call) return;
-    if (pc.connectionState === 'connected') startCallTimer();
+    if (pc.connectionState === 'connected') { if (!callTimer) startCallTimer(); }
     if (pc.connectionState === 'failed') {
-      setCallStatus('Voice link failed (network). Translation still works.');
+      // e.g. switched Wi-Fi <-> mobile data: renegotiate a new network path.
+      setCallStatus('Voice link lost. Reconnecting audio…');
+      if (call.role === 'caller') restartIce();
     }
   };
+}
+
+async function restartIce() {
+  try {
+    const offer = await pc.createOffer({ iceRestart: true });
+    await pc.setLocalDescription(offer);
+    wsSend({ type: 'rtc', callId: call.id, data: { sdp: pc.localDescription } });
+  } catch (e) { console.warn('ICE restart failed', e); }
 }
 
 async function onRtc(data) {
@@ -521,6 +534,12 @@ const SETTLE_MS = 1000;
 const ECHO_TAIL_MS = 700;        // after a translation finishes playing
 const THEM_TALKING_MS = 1200;    // after the friend's last live caption
 let ttsEndedAt = 0, theyTalkedAt = 0;
+// When a translation interrupts me mid-sentence, the words I already said are
+// delivered as one last result right after we stop the mic; keep those.
+let acceptNextFinal = false;
+// Android Chrome ends recognition after every phrase anyway (and may beep on
+// each restart), so skip the extra "quick finish" restarts there.
+const IS_ANDROID = /Android/i.test(navigator.userAgent);
 function micShouldIgnore() {
   const now = Date.now();
   return ttsBusy > 0 || now - ttsEndedAt < ECHO_TAIL_MS || now - theyTalkedAt < THEM_TALKING_MS;
@@ -574,7 +593,8 @@ function startRecognition() {
         if (r.isFinal) {
           const t = r[0].transcript.trim();
           resetPartials();
-          if (t && !micShouldIgnore()) wsSend({ type: 'speech', text: t });
+          if (t && (acceptNextFinal || !micShouldIgnore())) wsSend({ type: 'speech', text: t });
+          acceptNextFinal = false;
         } else interim += r[0].transcript;
       }
       interim = interim.trim();
@@ -584,6 +604,7 @@ function startRecognition() {
       if (interim !== lastInterim) {
         lastInterim = interim;
         clearTimeout(settleTimer);
+        if (IS_ANDROID) return;
         // stop() makes Chrome deliver the final result now; onend restarts listening.
         settleTimer = setTimeout(() => { try { recognition?.stop(); } catch {} }, SETTLE_MS);
       }
@@ -608,6 +629,7 @@ function startRecognition() {
     // Chrome stops after silence; keep it running while the call is on.
     recognition.onend = () => {
       recognition.running = false;
+      acceptNextFinal = false;
       resetPartials();
       if (call?.active && !micMuted && ttsBusy === 0) setTimeout(startRecognition, restartDelay);
     };
@@ -640,11 +662,13 @@ function speak(text, langCode) {
   const voices = speechSynthesis.getVoices();
   const voice = voices.find((v) => v.lang === langCode) || voices.find((v) => v.lang.startsWith(langCode.slice(0, 2)));
   if (voice) u.voice = voice;
-  else toast(`No ${langCode} voice on this device, so the translation is shown as text only.`);
+  // Android loads voices late (empty list); Chrome still uses its default voice for u.lang.
+  else if (voices.length) toast(`No ${langCode} voice on this device, so the translation is shown as text only.`);
 
   // While the translation plays: stop listening and mute my outgoing voice,
   // so the robot voice isn't transcribed or sent back to the friend.
   ttsBusy++;
+  if (lastInterim) acceptNextFinal = true; // I was mid-sentence: keep what I said
   stopRecognition();
   localStream?.getAudioTracks().forEach((t) => { t.enabled = false; });
   let done = false, poll = null;
@@ -674,12 +698,29 @@ function speak(text, langCode) {
   speechSynthesis.speak(u);
 }
 
+// ---------- keep the screen on during a call ----------------------------------
+// When a phone screen turns off, the browser stops the mic and the connection.
+let wakeLock = null;
+async function acquireWakeLock() {
+  try { if ('wakeLock' in navigator && !wakeLock) wakeLock = await navigator.wakeLock.request('screen'); }
+  catch { /* not supported or denied: nothing else to do */ }
+  wakeLock?.addEventListener?.('release', () => { wakeLock = null; });
+}
+function releaseWakeLock() { wakeLock?.release().catch(() => {}); wakeLock = null; }
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !call?.active) return;
+  acquireWakeLock(); // the lock is dropped whenever the tab is hidden
+  if (!micMuted && ttsBusy === 0) startRecognition();
+  if (!ws && token) connectWs();
+});
+
 // ---------- ringtone ---------------------------------------------------------
 function startRingtone() {
   stopRingtone();
   try {
     audioCtx = audioCtx || new AudioContext();
     const ring = () => {
+      navigator.vibrate?.([300, 150, 300]);
       [0, 0.25].forEach((offset) => {
         const o = audioCtx.createOscillator();
         const g = audioCtx.createGain();
@@ -694,7 +735,7 @@ function startRingtone() {
     ringTimer = setInterval(ring, 2000);
   } catch { /* no audio: the popup is enough */ }
 }
-function stopRingtone() { clearInterval(ringTimer); ringTimer = null; }
+function stopRingtone() { clearInterval(ringTimer); ringTimer = null; navigator.vibrate?.(0); }
 
 // ---------- transcript -------------------------------------------------------
 function addMsg(who, main, sub) {
