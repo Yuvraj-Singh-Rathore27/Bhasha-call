@@ -1,0 +1,88 @@
+# Architecture (v0.2: accounts, friends, calls)
+
+## The three AI building blocks
+Any speech translator, from this demo to a production app, is built from three steps:
+
+| Step | What it does | In v0.1 | Production options |
+|---|---|---|---|
+| **STT** (speech-to-text / ASR) | Bengali audio → Bengali text | Chrome Web Speech API (`bn-IN`) | Streaming ASR APIs with Indian-language models (e.g. Google Cloud STT, Azure Speech, Sarvam AI, AI4Bharat/Bhashini models, Whisper-family) |
+| **MT** (machine translation) | Bengali text → Hindi text | Google (free, no key), Claude API, Ollama, or a mock | Claude / other LLMs, Google Translate, IndicTrans2 |
+| **TTS** (text-to-speech) | Hindi text → Hindi audio | Browser `speechSynthesis` (`hi-IN`) | Cloud neural TTS with Indian voices, voice cloning |
+
+## Data flow
+```
+ User A (Bengali)                    Server (Node)                      User B (Hindi)
+ ────────────────                    ─────────────                      ──────────────
+ 🎤 mic
+  │ SpeechRecognition(bn-IN)
+  ▼
+ "আপনি কেমন আছেন?" ──{speech}──▶  room lookup → B is "hi"
+                                    translate(text, bn, hi)
+                     ◀──{self}──     "आप कैसे हैं?" ───{translated}──▶  show text
+                                                                       speechSynthesis(hi-IN)
+                                                                        🔊 speaker
+```
+The same path runs in reverse when B speaks.
+
+## Accounts, friends and calls (v0.2)
+- Users sign up with a username, password and **the language they speak**. Data is saved in `data/db.json` (`src/store.js`); passwords are hashed with scrypt.
+- Friends: send a request by username; the other user accepts. Only friends can call each other.
+- Calls: the server rings the friend, then relays WebRTC offer/answer/ICE so the **real voice** flows peer-to-peer (STUN/TURN from `.env`). At the same time each browser runs speech recognition in its owner's language, and the server translates each sentence for the listener, whose browser speaks it aloud. The original voice plays at low volume by default (slider in the call screen).
+
+## REST API (JSON, `Authorization: Bearer <token>` except register/login)
+| method + path | body | result |
+|---|---|---|
+| `POST /api/register` | `username`, `password`, `displayName`, `lang` | `{ user, token }` |
+| `POST /api/login` | `username`, `password` | `{ user, token }` |
+| `POST /api/logout` | – | ends the session |
+| `GET /api/me`, `PATCH /api/me` | `lang`, `displayName` | the current user |
+| `GET /api/friends` | – | `{ friends[{...user, online}], incoming[], outgoing[] }` |
+| `POST /api/friends/request` | `username` | `{ status: 'sent' \| 'friends', user }` |
+| `POST /api/friends/respond` | `userId`, `accept` | accept or decline a request |
+| `DELETE /api/friends/:id` | – | remove a friend |
+| `GET /api/ice` | – | `{ iceServers }` for `RTCPeerConnection` |
+| `GET /api/languages` | – | the language registry |
+
+## WebSocket protocol (`/ws?token=<token>`, JSON messages)
+
+**Client → Server**
+| type | fields | meaning |
+|---|---|---|
+| `call:invite` | `to` (userId) | ring a friend |
+| `call:accept` | `callId` | answer a ringing call |
+| `call:decline` | `callId` | reject a ringing call |
+| `call:end` | `callId` | hang up (or cancel while ringing) |
+| `rtc` | `callId`, `data` (`{sdp}` or `{candidate}`) | WebRTC signaling, relayed to the other side |
+| `speech:partial` | `text` | the sentence so far while the speaker is still talking (sent about every 600 ms) for live captions |
+| `speech` | `text` | one finished sentence from the speaker (only during an active call) |
+
+**Server → Client**
+| type | fields | meaning |
+|---|---|---|
+| `hello` | `user` | connected and logged in |
+| `presence` | `userId`, `online` | a friend came online or went offline |
+| `friends:changed` | – | refetch `/api/friends` |
+| `call:ringing` | `callId`, `peer` | (caller) the friend's phone is ringing |
+| `call:incoming` | `callId`, `from` | (callee) someone is calling you |
+| `call:accepted` | `callId`, `peer` | call is live; the caller now sends the WebRTC offer |
+| `call:ended` | `callId?`, `reason`, `by?`, `peer?` | `declined`, `no-answer`, `busy`, `offline`, `hangup`, `disconnected`, `answered-elsewhere` |
+| `rtc` | `callId`, `data` | WebRTC signaling from the other side |
+| `self` | `text`, `lang` | echo of what the speaker said (so they can check what was recognised) |
+| `translated:partial` | `from`, `original`, `text` | live caption: translation of the sentence so far (not spoken aloud; stale ones are dropped) |
+| `translated` | `from{...user}`, `original`, `text`, `ttsLang`, `ms` | translated sentence for the listener; `ms` = server-side latency |
+| `error` | `error` | something went wrong |
+
+## Why this design for a demo
+- **No audio goes to the server.** Voice goes peer-to-peer (WebRTC); only short text reaches the server, which keeps it tiny and cheap.
+- **Free STT and TTS from the browser**, so the only paid part is translation.
+- **Swappable parts.** Each block sits behind a function, so moving to production means replacing one piece at a time.
+
+## Making it feel real-time
+- **Live captions:** while you talk, the sentence so far is translated (via `TRANSLATOR_LIVE`, default Google, which is fast) and shown to your friend as it grows.
+- **Quick finish:** if your words stop changing for about 1 s, the browser finalises the sentence at once instead of waiting for Chrome's own pause detection, which can wait a long time when there is background noise. The final sentence is then spoken aloud.
+- **Fallback:** if the main translator (e.g. Gemini) fails or is slow, `TRANSLATOR_FALLBACK` is used.
+
+## Known trade-offs
+- Sentence-level means the listener waits for the speaker to pause. Latency is roughly 1–3 s.
+- The listener hears a robot voice, not the speaker's real voice or tone.
+- Browser STT for Bengali needs a network connection and varies by device. Firefox and Safari support is weak.

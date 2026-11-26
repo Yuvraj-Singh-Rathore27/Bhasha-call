@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bhasha Call – speak your language, be understood</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main>
+    <header class="top">
+      <div>
+        <h1>Bhasha Call</h1>
+        <p class="tag">Call a friend. You speak your language, they hear theirs.</p>
+      </div>
+      <div id="meBox" class="meBox hidden">
+        <div class="meName"><span id="meName"></span> <span id="meUser" class="muted"></span></div>
+        <button id="logoutBtn" class="link">Log out</button>
+      </div>
+    </header>
+
+    <!-- ===== Log in / Sign up ===== -->
+    <section id="authView" class="card hidden">
+      <div class="tabs" role="tablist">
+        <button id="tabLogin" class="tab active" role="tab" aria-selected="true">Log in</button>
+        <button id="tabSignup" class="tab" role="tab" aria-selected="false">Sign up</button>
+      </div>
+      <form id="authForm" class="form">
+        <label>Phone number or username <input id="authUser" autocomplete="username" required placeholder="e.g. +919876543210 or yuvraj" /></label>
+        <label class="signupOnly hidden">Your name <input id="authName" placeholder="Shown to your friends" /></label>
+        <label>Password <input id="authPass" type="password" autocomplete="current-password" required minlength="6" /></label>
+        <label class="signupOnly hidden">The language you speak
+          <select id="authLang"></select>
+          <span class="hint">Your microphone listens for this language, and your friends' words are translated into it.</span>
+        </label>
+        <button id="authSubmit" class="primary" type="submit">Log in</button>
+        <p id="authError" class="error" role="alert"></p>
+      </form>
+    </section>
+
+    <!-- ===== Home: language, add friend, friends list ===== -->
+    <section id="homeView" class="hidden">
+      <div class="card">
+        <label class="row">
+          <span>I speak</span>
+          <select id="myLang"></select>
+        </label>
+        <p class="hint">Speak only this language on calls. If you choose Hindi and speak English, the app writes the English sounds in Hindi letters.</p>
+      </div>
+
+      <div class="card">
+        <h2>Add a friend</h2>
+        <form id="addForm" class="inline">
+          <input id="addUser" placeholder="Their phone number or username" autocomplete="off" required />
+          <button class="primary" type="submit">Send request</button>
+        </form>
+        <p id="addMsg" class="hint" role="status"></p>
+      </div>
+
+      <div id="requestsCard" class="card hidden">
+        <h2>Friend requests</h2>
+        <ul id="requests" class="list"></ul>
+      </div>
+
+      <div class="card">
+        <h2>Friends</h2>
+        <ul id="friends" class="list"></ul>
+        <p id="noFriends" class="hint">No friends yet. Add someone by their phone number or username. They need to accept your request.</p>
+        <p id="pendingOut" class="hint"></p>
+      </div>
+    </section>
+
+    <!-- ===== In a call ===== -->
+    <section id="callView" class="card callCard hidden">
+      <div class="callHead">
+        <div class="avatar big" id="callAvatar"></div>
+        <div>
+          <div class="callName" id="callName"></div>
+          <div class="callStatus" id="callStatus">Calling…</div>
+          <div class="hint" id="callLangs"></div>
+        </div>
+      </div>
+
+      <p id="micStatus" class="micStatus" role="status"></p>
+      <div id="log" class="log" aria-live="polite"></div>
+
+      <div class="controls">
+        <button id="muteBtn" aria-pressed="false">🎤 Mute</button>
+        <button id="hangBtn" class="danger">📞 Hang up</button>
+      </div>
+      <div class="controls small">
+        <label class="row small">Original voice
+          <input id="origVol" type="range" min="0" max="1" step="0.05" value="0.15" />
+        </label>
+        <label class="row small"><input type="checkbox" id="autoSpeak" checked /> Speak translations aloud</label>
+      </div>
+      <form id="typeForm" class="inline">
+        <input id="typeInput" placeholder="…or type a message" autocomplete="off" />
+        <button type="submit">Send</button>
+      </form>
+      <p class="hint">Wear headphones so your mic doesn't pick up the translated voice.</p>
+    </section>
+
+    <p id="toast" class="toast hidden" role="status"></p>
+  </main>
+
+  <!-- Incoming call popup -->
+  <div id="incoming" class="modal hidden" role="dialog" aria-labelledby="inName">
+    <div class="modalBox">
+      <div class="avatar big pulse" id="inAvatar"></div>
+      <div class="callName" id="inName"></div>
+      <div class="hint" id="inInfo"></div>
+      <div class="controls center">
+        <button id="declineBtn" class="danger">Decline</button>
+        <button id="acceptBtn" class="primary">Accept</button>
+      </div>
+    </div>
+  </div>
+
+  <audio id="remoteAudio" autoplay playsinline></audio>
+  <script src="app.js"></script>
+</body>
+</html>

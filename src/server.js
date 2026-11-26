@@ -1,0 +1,297 @@
+// Bhasha Call server.
+// - REST API: sign up / log in, friends, ICE (STUN/TURN) config
+// - WebSocket /ws: online presence, call signaling (ring / accept / hang up),
+//   WebRTC offer/answer/ICE relay, and live translation of each spoken sentence
+require('dotenv').config();
+const path = require('path');
+const http = require('http');
+const crypto = require('crypto');
+const express = require('express');
+const { WebSocketServer } = require('ws');
+const { LANGUAGES } = require('./languages');
+const { translate } = require('./translator');
+const store = require('./store');
+
+const RING_SECONDS = Number(process.env.CALL_RING_SECONDS) || 35;
+const validLang = (l) => Boolean(LANGUAGES[l]);
+
+// ---------- HTTP API ----------------------------------------------------------
+const app = express();
+app.use(express.json());
+app.use(express.static(path.join(__dirname, '..', 'public')));
+
+const wrap = (fn) => (req, res) => {
+  try { fn(req, res); } catch (e) {
+    if (e instanceof store.StoreError) return res.status(e.status).json({ error: e.message });
+    console.error(e);
+    res.status(500).json({ error: 'Server error' });
+  }
+};
+
+function auth(req, res, next) {
+  const token = (req.get('authorization') || '').replace(/^Bearer /, '');
+  const user = store.userByToken(token);
+  if (!user) return res.status(401).json({ error: 'Not logged in' });
+  req.user = user;
+  req.token = token;
+  next();
+}
+
+app.get('/api/languages', (_req, res) => res.json(LANGUAGES));
+
+app.post('/api/register', wrap((req, res) => res.json(store.register(req.body, validLang))));
+app.post('/api/login', wrap((req, res) => res.json(store.login(req.body))));
+app.post('/api/logout', auth, wrap((req, res) => { store.logout(req.token); res.json({ ok: true }); }));
+
+app.get('/api/me', auth, (req, res) => res.json(store.publicUser(req.user)));
+app.patch('/api/me', auth, wrap((req, res) => {
+  const user = store.updateUser(req.user.id, req.body, validLang);
+  store.friendIds(user.id).forEach((id) => notify(id, { type: 'friends:changed' }));
+  res.json(user);
+}));
+
+app.get('/api/friends', auth, (req, res) => {
+  const data = store.listFriends(req.user.id);
+  data.friends = data.friends.map((f) => ({ ...f, online: isOnline(f.id) }));
+  res.json(data);
+});
+app.post('/api/friends/request', auth, wrap((req, res) => {
+  const result = store.sendRequest(req.user.id, req.body.username);
+  notify(result.user.id, { type: 'friends:changed' });
+  res.json(result);
+}));
+app.post('/api/friends/respond', auth, wrap((req, res) => {
+  store.respondRequest(req.user.id, req.body.userId, Boolean(req.body.accept));
+  notify(req.body.userId, { type: 'friends:changed' });
+  res.json({ ok: true });
+}));
+app.delete('/api/friends/:id', auth, wrap((req, res) => {
+  store.removeFriend(req.user.id, req.params.id);
+  notify(req.params.id, { type: 'friends:changed' });
+  res.json({ ok: true });
+}));
+
+// STUN/TURN servers for WebRTC. TURN relays audio when two people are on
+// networks that can't connect directly (mobile data, strict Wi-Fi).
+const splitList = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
+app.get('/api/ice', auth, (req, res) => {
+  const iceServers = [];
+  const stun = splitList(process.env.STUN_URLS || 'stun:stun.l.google.com:19302');
+  if (stun.length) iceServers.push({ urls: stun });
+  const turn = splitList(process.env.TURN_URLS);
+  if (turn.length) {
+    if (process.env.TURN_SECRET) {
+      // Time-limited credentials (coturn "REST API" / use-auth-secret style).
+      const username = `${Math.floor(Date.now() / 1000) + 3600}:${req.user.id}`;
+      const credential = crypto.createHmac('sha1', process.env.TURN_SECRET).update(username).digest('base64');
+      iceServers.push({ urls: turn, username, credential });
+    } else if (process.env.TURN_USERNAME) {
+      iceServers.push({ urls: turn, username: process.env.TURN_USERNAME, credential: process.env.TURN_CREDENTIAL });
+    }
+  }
+  res.json({ iceServers });
+});
+
+// ---------- WebSocket: presence + calls + translation ----------------------
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: '/ws' });
+
+const sockets = new Map(); // userId -> Set<ws>   (a user may have several tabs open)
+const calls = new Map();   // callId -> { id, caller, callee, callerWs, calleeWs, state, timer, startedAt }
+const userCall = new Map(); // userId -> callId    (busy check)
+
+function send(ws, msg) {
+  if (ws && ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
+}
+function notify(userId, msg) { (sockets.get(userId) || []).forEach((ws) => send(ws, msg)); }
+function isOnline(userId) { return (sockets.get(userId)?.size || 0) > 0; }
+
+function endCall(call, reason, endedBy) {
+  if (!calls.has(call.id)) return;
+  clearTimeout(call.timer);
+  calls.delete(call.id);
+  userCall.delete(call.caller);
+  userCall.delete(call.callee);
+  const msg = { type: 'call:ended', callId: call.id, reason, by: endedBy };
+  send(call.callerWs, msg);
+  if (call.calleeWs) send(call.calleeWs, msg);
+  else notify(call.callee, msg); // still ringing on every tab of the callee
+}
+
+function peerSocketOf(call, ws) {
+  if (call.state !== 'active') return null;
+  if (ws === call.callerWs) return call.calleeWs;
+  if (ws === call.calleeWs) return call.callerWs;
+  return null;
+}
+
+function activeCallOf(ws) {
+  const call = calls.get(userCall.get(ws.userId));
+  return call && peerSocketOf(call, ws) ? call : null;
+}
+
+const handlers = {
+  'call:invite'(ws, msg) {
+    const me = store.getUser(ws.userId);
+    const to = store.getUser(msg.to);
+    if (!to || !store.areFriends(me.id, to.id)) return send(ws, { type: 'error', error: 'You can only call friends' });
+    if (userCall.has(me.id)) return send(ws, { type: 'error', error: 'You are already in a call' });
+    if (!isOnline(to.id)) return send(ws, { type: 'call:ended', reason: 'offline', peer: store.publicUser(to) });
+    if (userCall.has(to.id)) return send(ws, { type: 'call:ended', reason: 'busy', peer: store.publicUser(to) });
+
+    const call = { id: crypto.randomUUID(), caller: me.id, callee: to.id, callerWs: ws, calleeWs: null, state: 'ringing' };
+    call.timer = setTimeout(() => endCall(call, 'no-answer'), RING_SECONDS * 1000);
+    calls.set(call.id, call);
+    userCall.set(me.id, call.id);
+    userCall.set(to.id, call.id);
+    send(ws, { type: 'call:ringing', callId: call.id, peer: store.publicUser(to) });
+    notify(to.id, { type: 'call:incoming', callId: call.id, from: store.publicUser(me) });
+  },
+
+  'call:accept'(ws, msg) {
+    const call = calls.get(msg.callId);
+    if (!call || call.callee !== ws.userId || call.state !== 'ringing') return;
+    clearTimeout(call.timer);
+    call.state = 'active';
+    call.calleeWs = ws;
+    call.startedAt = Date.now();
+    // stop ringing on the callee's other tabs
+    (sockets.get(call.callee) || []).forEach((s) => {
+      if (s !== ws) send(s, { type: 'call:ended', callId: call.id, reason: 'answered-elsewhere' });
+    });
+    send(call.callerWs, { type: 'call:accepted', callId: call.id, peer: store.publicUser(store.getUser(call.callee)) });
+    send(ws, { type: 'call:accepted', callId: call.id, peer: store.publicUser(store.getUser(call.caller)) });
+  },
+
+  'call:decline'(ws, msg) {
+    const call = calls.get(msg.callId);
+    if (call && call.callee === ws.userId && call.state === 'ringing') endCall(call, 'declined', ws.userId);
+  },
+
+  'call:end'(ws, msg) {
+    const call = calls.get(msg.callId);
+    if (call && (call.caller === ws.userId || call.callee === ws.userId)) endCall(call, 'hangup', ws.userId);
+  },
+
+  // WebRTC offer / answer / ICE candidate, passed straight to the other side.
+  rtc(ws, msg) {
+    const call = calls.get(msg.callId);
+    const peer = call && peerSocketOf(call, ws);
+    if (peer) send(peer, { type: 'rtc', callId: call.id, data: msg.data });
+  },
+
+  // One finished sentence from the speaker -> translate -> the listener.
+  // Live caption: the sentence so far, while the speaker is still talking.
+  // Only the newest partial is delivered; stale ones are dropped.
+  async 'speech:partial'(ws, msg) {
+    const text = String(msg.text || '').trim().slice(0, 1000);
+    const call = activeCallOf(ws);
+    if (!text || !call) return;
+    const seq = (ws.partialSeq = (ws.partialSeq || 0) + 1);
+    const peerWs = peerSocketOf(call, ws);
+    const me = store.getUser(ws.userId);
+    const peer = store.getUser(peerWs.userId);
+    try {
+      const translated = await translate(text, me.lang, peer.lang, { live: true });
+      if (seq !== ws.partialSeq) return; // a newer partial or the final sentence arrived
+      send(peerWs, { type: 'translated:partial', from: store.publicUser(me), original: text, text: translated });
+    } catch { /* captions are best-effort */ }
+  },
+
+  async speech(ws, msg) {
+    const text = String(msg.text || '').trim().slice(0, 1000);
+    const call = activeCallOf(ws);
+    if (!text || !call) return;
+    ws.partialSeq = (ws.partialSeq || 0) + 1; // cancel any caption still being translated
+    const peerWs = peerSocketOf(call, ws);
+    const me = store.getUser(ws.userId);
+    const peer = store.getUser(peerWs.userId);
+    const started = Date.now();
+    send(ws, { type: 'self', text, lang: me.lang });
+    try {
+      const translated = await translate(text, me.lang, peer.lang);
+      send(peerWs, {
+        type: 'translated',
+        from: store.publicUser(me),
+        original: text,
+        text: translated,
+        ttsLang: LANGUAGES[peer.lang].code,
+        ms: Date.now() - started,
+      });
+    } catch (err) {
+      console.error('translate failed:', err.message);
+      send(ws, { type: 'error', error: 'Translation failed: ' + err.message });
+    }
+  },
+};
+
+wss.on('connection', (ws, req) => {
+  const token = new URL(req.url, 'http://x').searchParams.get('token');
+  const user = store.userByToken(token);
+  if (!user) { send(ws, { type: 'error', error: 'Not logged in' }); return ws.close(4001, 'unauthorized'); }
+
+  ws.userId = user.id;
+  const firstSocket = !isOnline(user.id);
+  if (!sockets.has(user.id)) sockets.set(user.id, new Set());
+  sockets.get(user.id).add(ws);
+  if (firstSocket) store.friendIds(user.id).forEach((id) => notify(id, { type: 'presence', userId: user.id, online: true }));
+  send(ws, { type: 'hello', user: store.publicUser(user) });
+
+  // keep-alive so proxies/tunnels don't drop idle sockets
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+
+  ws.on('message', async (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return; }
+    const handler = handlers[msg.type];
+    if (handler) {
+      try { await handler(ws, msg); } catch (e) { console.error(msg.type, e); }
+    }
+  });
+
+  ws.on('close', () => {
+    const set = sockets.get(user.id);
+    set?.delete(ws);
+    // end a call this socket was part of
+    const call = calls.get(userCall.get(user.id));
+    if (call && (call.callerWs === ws || call.calleeWs === ws)) endCall(call, 'disconnected', user.id);
+    if (!set || set.size === 0) {
+      sockets.delete(user.id);
+      // a ringing call to this user can't be answered any more
+      if (call && call.callee === user.id && call.state === 'ringing') endCall(call, 'offline');
+      store.friendIds(user.id).forEach((id) => notify(id, { type: 'presence', userId: user.id, online: false }));
+    }
+  });
+});
+
+const pingTimer = setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (!ws.isAlive) return ws.terminate();
+    ws.isAlive = false;
+    ws.ping();
+  });
+}, 30000);
+wss.on('close', () => clearInterval(pingTimer));
+
+const PORT = process.env.PORT || 3000;
+if (require.main === module) {
+  // The WebSocketServer re-emits the HTTP server's errors, so handle both.
+  const onListenError = (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`\nPort ${PORT} is already in use. Bhasha Call (or another app) is probably already running.`);
+      console.error(`  - Open http://localhost:${PORT} if it is Bhasha Call, or`);
+      console.error(`  - stop the other program, or`);
+      console.error(`  - use another port:  set PORT=3001 in .env\n`);
+      process.exit(1);
+    }
+    throw err;
+  };
+  server.on('error', onListenError);
+  wss.on('error', () => {}); // already reported by the server handler above
+  server.listen(PORT, () => {
+    console.log(`Bhasha Call running on http://localhost:${PORT}  (translator: ${process.env.TRANSLATOR || 'mock'})`);
+  });
+}
+
+module.exports = { server };
