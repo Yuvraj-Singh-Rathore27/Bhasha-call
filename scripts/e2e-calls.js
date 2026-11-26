@@ -46,6 +46,24 @@ async function launch(name) {
     args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--autoplay-policy=no-user-gesture-required', '--no-first-run'],
   });
   const page = await browser.newPage();
+  // A fake speech recognizer we control: window.__say(text, isFinal) makes the
+  // app receive a result as if the user had said it (real recognition needs a
+  // real voice and Google's servers, so it can't be tested reliably here).
+  await page.evaluateOnNewDocument(() => {
+    window.SpeechRecognition = window.webkitSpeechRecognition = class FakeRecognition {
+      start() { window.__sr = this; this.running = true; setTimeout(() => this.onstart?.(), 5); }
+      stop() { this.running = false; setTimeout(() => this.onend?.(), 5); }
+      abort() { this.stop(); }
+    };
+    window.__say = (text, isFinal = true) => {
+      const sr = window.__sr;
+      if (!sr || !sr.running) return false;
+      const alt = [{ transcript: text }];
+      alt.isFinal = isFinal;
+      sr.onresult?.({ resultIndex: 0, results: [alt] });
+      return true;
+    };
+  });
   page.errors = [];
   page.on('pageerror', (e) => page.errors.push(e.message));
   page.on('console', (m) => { if (m.type() === 'error') page.errors.push(m.text()); });
@@ -83,7 +101,17 @@ async function login(page, user, pass, lang) {
 }
 
 async function clickCall(page) {
-  await page.waitForFunction(() => document.querySelector('#friends .item button.primary:not([disabled])'), { timeout: 20000 });
+  try {
+    await page.waitForFunction(() => document.querySelector('#friends .item button.primary:not([disabled])'), { timeout: 20000 });
+  } catch {
+    const state = await page.evaluate(() => ({
+      friends: document.getElementById('friends').innerText.replace(/\s+/g, ' '),
+      buttons: [...document.querySelectorAll('#friends .item button.primary')].map((b) => b.textContent + (b.disabled ? ' (disabled)' : '')),
+      callView: !document.getElementById('callView').classList.contains('hidden'),
+      status: document.getElementById('callStatus').textContent,
+    }));
+    throw new Error('no enabled Call button: ' + JSON.stringify(state));
+  }
   await page.click('#friends .item button.primary');
 }
 
@@ -142,6 +170,25 @@ async function step(name, fn) {
       await b.click('#typeForm button');
       const got = await a.waitForFunction(() => document.querySelector('#log .msg.them:not(.interim) .main')?.textContent, { timeout: 15000 });
       log('   A got:', await got.jsonValue());
+    });
+
+    await step('A speaks (microphone) -> B gets the translation', async () => {
+      await a.waitForFunction(() => window.__sr && window.__sr.running, { timeout: 10000 });
+      await a.evaluate(() => { window.__say('good morning my friend', false); window.__say('good morning my friend', true); });
+      const got = await b.waitForFunction(() => [...document.querySelectorAll('#log .msg.them:not(.interim)')].map((m) => m.innerText).find((t) => /good morning|सुप्रभात|शुभ/i.test(t)), { timeout: 15000 });
+      log('   B got:', (await got.jsonValue()).replace(/\s+/g, ' '));
+    });
+
+    await step("A is heard even while B's mic sends noise captions", async () => {
+      // B's phone mic picks up room noise: it keeps sending live captions...
+      await b.waitForFunction(() => window.__sr && window.__sr.running, { timeout: 10000 });
+      await b.evaluate(() => { window.__noise = setInterval(() => window.__say('डिस्क्रिप्शन में जाते', false), 300); });
+      await a.waitForFunction(() => document.querySelector('#log .msg.them.interim'), { timeout: 15000 }); // A sees B's captions
+      // ...and A speaks at the same time: A's words must still go through.
+      await a.evaluate(() => window.__say('see you tomorrow evening', true));
+      const got = await b.waitForFunction(() => [...document.querySelectorAll('#log .msg.them:not(.interim)')].map((m) => m.innerText).find((t) => /tomorrow evening|कल शाम/i.test(t)), { timeout: 15000 });
+      log('   B got:', (await got.jsonValue()).replace(/\s+/g, ' '));
+      await b.evaluate(() => clearInterval(window.__noise));
     });
 
     await step('A hangs up: both screens go back home with a message', async () => {

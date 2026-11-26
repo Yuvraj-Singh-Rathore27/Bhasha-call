@@ -701,7 +701,13 @@ let acceptNextFinal = false;
 const IS_ANDROID = /Android/i.test(navigator.userAgent);
 function micShouldIgnore() {
   const now = Date.now();
-  return ttsBusy > 0 || now - ttsEndedAt < ECHO_TAIL_MS || now - theyTalkedAt < THEM_TALKING_MS;
+  if (ttsBusy > 0 || now - ttsEndedAt < ECHO_TAIL_MS) return true; // our speaker is playing a translation
+  // "Friend is talking" only matters if their REAL voice comes out of our
+  // speaker (Original voice slider up). Otherwise their captions say nothing
+  // about our microphone, and ignoring it would throw away our own words,
+  // e.g. when their phone's mic picks up room noise and keeps sending captions.
+  const hearingRealVoice = Number($('origVol').value) > 0;
+  return hearingRealVoice && now - theyTalkedAt < THEM_TALKING_MS;
 }
 let partialTimer = null, lastPartialSent = '', pendingPartial = '', settleTimer = null, lastInterim = '';
 let restartDelay = 150;
@@ -849,10 +855,17 @@ function speak(text, langCode) {
   };
   u.onend = finish;
   u.onerror = finish;
-  // Chrome sometimes never fires onend: finish only once nothing is speaking any more.
+  // Chrome sometimes never fires onend, or gets stuck "speaking" forever (a
+  // known bug). Don't keep the microphone off for long because of that: give
+  // up after about as long as the sentence takes to say.
+  const maxMs = 3000 + text.length * 200;
   poll = setInterval(() => {
     const idle = !speechSynthesis.speaking && !speechSynthesis.pending;
-    if ((idle && Date.now() - startedAt > 1500) || Date.now() - startedAt > 30000) finish();
+    const elapsed = Date.now() - startedAt;
+    if ((idle && elapsed > 1500) || elapsed > maxMs) {
+      if (!idle) speechSynthesis.cancel(); // un-stick it for the next sentence
+      finish();
+    }
   }, 300);
   speechSynthesis.speak(u);
 }
