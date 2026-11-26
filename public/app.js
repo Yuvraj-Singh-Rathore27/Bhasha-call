@@ -248,6 +248,9 @@ function connectWs() {
   ws.onmessage = (e) => handle(JSON.parse(e.data));
   ws.onopen = () => {
     reconnectDelay = 500;
+    // A popup from before the reconnect may be out of date; if that call is
+    // still ringing, the server announces it again right away.
+    if (incoming) { incoming = null; show('incoming', false); stopRingtone(); }
     clearInterval(heartbeat);
     heartbeat = setInterval(() => wsSend({ type: 'ping' }), 15000);
     if (call?.active && call.id) wsSend({ type: 'call:resume', callId: call.id });
@@ -281,7 +284,9 @@ function handle(msg) {
     }
     case 'friends:changed': loadFriends(); break;
     case 'call:ringing':
-      if (call) { call.id = msg.callId; setCallStatus('Ringing…'); }
+      if (call && !call.id) { call.id = msg.callId; setCallStatus('Ringing…'); }
+      // We hung up before the server even started ringing: cancel it now.
+      else if (!call || call.id !== msg.callId) wsSend({ type: 'call:end', callId: msg.callId });
       break;
     case 'call:incoming': onIncoming(msg); break;
     case 'call:accepted': onAccepted(msg); break;
@@ -414,7 +419,8 @@ $('addForm').onsubmit = async (e) => {
 // microphone can be used by only one thing at a time, and if WebRTC holds it,
 // speech recognition hears nothing (so nothing gets translated). With it off,
 // speech recognition has the mic to itself; the friend hears the translation.
-const sendRealVoice = () => localStorage.getItem('realVoice') === '1';
+// (a function declaration, so it can be used anywhere in this file)
+function sendRealVoice() { return localStorage.getItem('realVoice') === '1'; }
 
 async function prepareMedia() {
   localStream = null;
@@ -438,7 +444,9 @@ async function startCall(friend) {
 }
 
 function onIncoming(msg) {
-  if (call || incoming) return; // server already blocks this; just in case
+  if (call) return; // busy (the server normally prevents this)
+  if (incoming && incoming.callId === msg.callId) return; // same call announced again (reconnect)
+  if (incoming) stopRingtone(); // an older popup is replaced by the newer call
   incoming = { callId: msg.callId, from: msg.from };
   $('inAvatar').textContent = initial(msg.from);
   $('inName').textContent = `${msg.from.displayName} is calling…`;
@@ -475,7 +483,8 @@ $('declineBtn').onclick = () => {
 };
 
 async function onAccepted(msg) {
-  if (!call) return;
+  // We already hung up: tell the server, so the friend isn't left waiting.
+  if (!call) return wsSend({ type: 'call:end', callId: msg.callId });
   // We both pressed Call at once: the server joined us to the friend's call,
   // so take its id and our role in it (we're the one answering).
   if (!call.id && msg.role) { call.id = msg.callId; call.role = msg.role; }
@@ -508,6 +517,7 @@ const END_REASONS = {
   'answered-elsewhere': () => 'Answered in another tab.',
   'not-friends': () => 'You can only call friends.',
   'already-in-call': () => 'You are already in a call.',
+  cancelled: (p) => `${p} hung up before you answered.`,
 };
 
 function onEnded(msg) {

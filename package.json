@@ -7,7 +7,8 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
-    "test": "node src/selftest.js"
+    "test": "node src/selftest.js",
+    "test:browser": "node scripts/e2e-calls.js"
   },
   "dependencies": {
     "dotenv": "^16.4.5",
@@ -15,5 +16,8 @@
     "pg": "^8.23.1",
     "web-push": "^4.0.0",
     "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "puppeteer-core": "^25.19.0"
   }
 }

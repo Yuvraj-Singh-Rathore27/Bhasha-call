@@ -199,7 +199,14 @@ const handlers = {
 
   async 'call:accept'(ws, msg) {
     const call = calls.get(msg.callId);
-    if (!call || call.callee !== ws.userId || call.state !== 'ringing') return;
+    if (!call || call.callee !== ws.userId || call.state !== 'ringing') {
+      // Too late (caller hung up, or answered on another device): don't leave
+      // this phone stuck on "Connecting…".
+      if (!call || call.state !== 'active' || call.calleeWs !== ws) {
+        send(ws, { type: 'call:ended', callId: msg.callId, reason: 'cancelled' });
+      }
+      return;
+    }
     clearTimeout(call.timer);
     call.state = 'active';
     call.calleeWs = ws;

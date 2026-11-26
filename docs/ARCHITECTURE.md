@@ -74,7 +74,7 @@ The same path runs in reverse when B speaks.
 | `call:peer-reconnecting` | `callId` | the other side lost its connection; the call is kept for `CALL_RECONNECT_GRACE_SECONDS` (default 20) |
 | `call:resumed` | `callId` | the dropped side is back; translation continues |
 | `pong` | – | reply to `ping` |
-| `call:ended` | `callId?`, `reason`, `by?`, `peer?` | `declined`, `no-answer`, `busy`, `offline`, `hangup`, `disconnected`, `answered-elsewhere`, `not-friends`, `already-in-call` |
+| `call:ended` | `callId?`, `reason`, `by?`, `peer?` | `declined`, `no-answer`, `busy`, `offline`, `hangup`, `disconnected`, `answered-elsewhere`, `not-friends`, `already-in-call`, `cancelled` (answered a call that had already ended) |
 | `rtc` | `callId`, `data` | WebRTC signaling from the other side |
 | `echo-ignored` | `text` | the speaker's mic picked up the translation their own phone just played, so it was not sent (echo loop guard) |
 | `self` | `text`, `lang` | echo of what the speaker said (so they can check what was recognised) |

@@ -10,7 +10,8 @@ Bhasha Call is a voice-calling app where two people who speak different language
 - `npm install`: install dependencies
 - `npm start`: run the server on http://localhost:3000
 - `npm run dev`: run with auto-reload
-- `npm test`: end-to-end self-test (mock translator, no mic or API key). **It must pass before you finish any task.**
+- `npm test`: end-to-end self-test of the server (mock translator, no mic or API key). **It must pass before you finish any task.**
+- `npm run test:browser`: two real Chrome windows sign up, befriend and call each other (ring, answer, translate, hang up, decline, cancel, call at once). **Run it after any change to `public/`**: `npm test` can't see browser errors. Needs Chrome (`CHROME_PATH` if not in the usual place).
 
 ## Code map
 | File | Responsibility |
@@ -42,6 +43,6 @@ Bhasha Call is a voice-calling app where two people who speak different language
 4. Document it in the README "Run it" section.
 
 ## Definition of done
-- `npm test` passes.
+- `npm test` passes, and `npm run test:browser` passes if anything in `public/` changed.
 - Manual check: two Chrome windows (bn and hi) in the same room can exchange messages both ways.
 - Docs are updated if behaviour or the protocol changed.
